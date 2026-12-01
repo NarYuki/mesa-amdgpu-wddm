@@ -137,6 +137,13 @@ option(
 )
 
 option(
+  'gallium-radeonsi-wddm',
+  type : 'boolean',
+  value : false,
+  description : 'build radeonsi on the WDDM winsys (Windows, bc250kmd/ps4gpu KMD) instead of libdrm.',
+)
+
+option(
   'gallium-rusticl',
   type : 'boolean',
   value : false,

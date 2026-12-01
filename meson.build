@@ -213,6 +213,10 @@ endif
 with_amdgpu_virtio = get_option('amdgpu-virtio')
 
 with_gallium_radeonsi = gallium_drivers.contains('radeonsi')
+with_radeonsi_wddm = with_gallium_radeonsi and get_option('gallium-radeonsi-wddm')
+if get_option('gallium-radeonsi-wddm') and host_machine.system() != 'windows'
+  error('gallium-radeonsi-wddm is for Windows only')
+endif
 with_gallium_r300 = gallium_drivers.contains('r300')
 with_gallium_r600 = gallium_drivers.contains('r600')
 with_gallium_nouveau = gallium_drivers.contains('nouveau')
@@ -794,7 +798,7 @@ _libdrm_checks = {
   },
   'amdgpu': {
     'version': '2.4.133',
-    'enabled': (with_amd_vk and not with_platform_windows) or with_gallium_radeonsi,
+    'enabled': (with_amd_vk and not with_platform_windows) or (with_gallium_radeonsi and not with_radeonsi_wddm),
   },
 }
 
@@ -915,8 +919,8 @@ endif
 
 with_gallium_st_d3d10umd =  get_option('gallium-d3d10umd')
 if with_gallium_st_d3d10umd
-  if not with_gallium_swrast
-    error('The d3d10umd state tracker requires gallium softpipe/llvmpipe.')
+  if not with_gallium_swrast and not with_radeonsi_wddm
+    error('The d3d10umd state tracker requires gallium softpipe/llvmpipe (or radeonsi with gallium-radeonsi-wddm).')
   endif
 endif
 
@@ -1089,6 +1093,7 @@ with_gfx_compute = [
   with_any_opengl,
   with_any_vk,
   with_clc,
+  get_option('gallium-d3d10umd'),
   with_gallium_va and with_video_encode,
   with_gallium_mediafoundation and with_video_encode,
 ].contains(true)
@@ -2173,7 +2178,7 @@ if not with_platform_windows and not dep_elf.found()
 endif
 if dep_elf.found()
   pre_args += '-DUSE_LIBELF'
-elif with_gallium_radeonsi and with_gfx_compute
+elif with_gallium_radeonsi and with_gfx_compute and not with_radeonsi_wddm
   error('Gallium driver radeonsi requires libelf')
 elif with_nouveau_vk
   error('NVK requires libelf')

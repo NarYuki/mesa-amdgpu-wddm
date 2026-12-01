@@ -9,6 +9,7 @@
 #include "si_pipe.h"
 #include "util/u_log.h"
 #include "util/u_memory.h"
+#include "util/strndup.h"
 
 DEBUG_GET_ONCE_OPTION(replace_shaders, "RADEON_REPLACE_SHADERS", NULL)
 

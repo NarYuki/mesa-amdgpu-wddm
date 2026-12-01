@@ -40,8 +40,16 @@
 #include "util/u_memory.h"
 
 
+#ifdef D3D10UMD_HW_SCREEN
+/* Hardware target (e.g. radeonsi on WDDM): gets the runtime adapter handle and its
+ * pfnQueryAdapterInfoCb so the winsys can read the KMD's UMD-private caps. */
+typedef HRESULT (APIENTRY *d3d10_query_adapter_info_cb)(HANDLE, const D3DDDICB_QUERYADAPTERINFO *);
+EXTERN_C struct pipe_screen *
+d3d10_create_hw_screen(HANDLE hRTAdapter, d3d10_query_adapter_info_cb query);
+#else
 EXTERN_C struct pipe_screen *
 d3d10_create_screen(void);
+#endif
 
 
 static HRESULT APIENTRY CloseAdapter(D3D10DDI_HADAPTER hAdapter);
@@ -78,7 +86,12 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
       return E_OUTOFMEMORY;
    }
 
+#ifdef D3D10UMD_HW_SCREEN
+   pAdaptor->screen = d3d10_create_hw_screen(pOpenData->hRTAdapter.handle,
+                                             pOpenData->pAdapterCallbacks->pfnQueryAdapterInfoCb);
+#else
    pAdaptor->screen = d3d10_create_screen();
+#endif
    if (!pAdaptor->screen) {
       free(pAdaptor);
       --numAdapters;

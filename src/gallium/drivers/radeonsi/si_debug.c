@@ -7,6 +7,11 @@
 #include "ac_debug.h"
 #include "driver_ddebug/dd_util.h"
 #include "si_pipe.h"
+
+#ifdef _WIN32
+#define popen _popen
+#define pclose _pclose
+#endif
 #include "util/u_dump.h"
 #include "util/u_log.h"
 #include "util/u_memory.h"

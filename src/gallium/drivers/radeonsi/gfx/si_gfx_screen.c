@@ -14,13 +14,17 @@
 #include "util/u_cpu_detect.h"
 #include "util/u_screen.h"
 
+#ifndef _WIN32
 #include <sys/utsname.h>
+#endif
 
 #if AMD_LLVM_AVAILABLE
 #include <llvm-c/TargetMachine.h>
 #endif
 
+#ifndef _WIN32
 #include <xf86drm.h>
+#endif
 
 static const struct debug_named_value radeonsi_shader_debug_options[] = {
    /* Shader logging options: */

@@ -25,7 +25,11 @@
 #include "virtio/virtio-gpu/drm_hw.h"
 #endif
 
+#ifdef RADEONSI_WDDM
+#include "amdgpu/wddm/amdgpu_wddm_public.h"
+#else
 #include <xf86drm.h>
+#endif
 
 static const struct debug_named_value radeonsi_debug_options[] = {
    /* Information logging options: */
@@ -265,6 +269,44 @@ static struct pipe_screen *radeonsi_screen_create_impl(struct radeon_winsys *ws,
    return &sscreen->b;
 }
 
+#ifdef RADEONSI_WDDM
+static uint64_t si_parse_debug_flags(void)
+{
+   uint64_t debug_flags = debug_get_flags_option("R600_DEBUG", radeonsi_debug_options, 0);
+   debug_flags |= debug_get_flags_option("AMD_DEBUG", radeonsi_debug_options, 0);
+
+   if (debug_flags & DBG(SAFEST)) {
+      debug_flags |= DBG(SAFER);
+      debug_flags |= DBG(NO_HYPERZ);
+      debug_flags |= DBG(NO_TILING);
+      debug_flags |= DBG(NO_DPBB);
+      debug_flags |= DBG(NO_FMASK);
+   }
+   if (debug_flags & DBG(SAFER)) {
+      debug_flags |= DBG(SAFE);
+      debug_flags |= DBG(NO_DCC);
+      debug_flags |= DBG(IB_CACHES_FLUSH);
+   }
+   if (debug_flags & DBG(SAFE)) {
+      debug_flags |= DBG(NO_DISPLAY_DCC);
+      debug_flags |= DBG(NO_EXPORTED_DCC);
+   }
+
+   return debug_flags;
+}
+
+struct pipe_screen *radeonsi_screen_create_wddm(const struct amdgpu_wddm_adapter *adapter,
+                                                const struct pipe_screen_config *config)
+{
+   if (config && config->options)
+      driParseConfigFiles(config->options, config->options_info,
+                          &(driConfigFileParseParams) { .driverName = "radeonsi" });
+
+   struct radeon_winsys *rw =
+      amdgpu_wddm_winsys_create(adapter, config, radeonsi_screen_create_impl, si_parse_debug_flags());
+   return rw ? rw->screen : NULL;
+}
+#else
 struct pipe_screen *radeonsi_screen_create(int fd, const struct pipe_screen_config *config)
 {
    struct radeon_winsys *rw = NULL;
@@ -341,3 +383,4 @@ struct pipe_screen *radeonsi_screen_create(int fd, const struct pipe_screen_conf
    drmFreeVersion(version);
    return rw ? rw->screen : NULL;
 }
+#endif /* RADEONSI_WDDM */

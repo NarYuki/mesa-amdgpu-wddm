@@ -14,6 +14,12 @@
 #include "util/hash_table.h"
 #include "util/u_debug.h"
 #include "util/u_memory.h"
+#ifdef _WIN32
+#include <io.h>
+#ifndef W_OK
+#define W_OK 2
+#endif
+#endif
 #include "ac_rgp.h"
 #include "ac_sqtt.h"
 

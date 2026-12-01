@@ -81,7 +81,7 @@ files_libradeonsi = files(
   'mm/si_vpe.h',
 )
 
-radeonsi_include_dirs = [inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_amd_common,
+radeonsi_include_dirs = [inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_amd_common, inc_gallium_winsys,
                          inc_gallium_drivers, inc_compiler, inc_amd, inc_amd_vpe, inc_virtio_gpu]
 radeonsi_deps = [dep_clock, dep_libdrm, idep_nir_headers, idep_amd_generated_headers,
                  idep_mesautil, idep_u_tracepoints, idep_si_tracepoints]
@@ -168,6 +168,9 @@ if with_gfx_compute
 endif
 
 libradeonsi_cflags = []
+if with_radeonsi_wddm
+  libradeonsi_cflags += ['-DRADEONSI_WDDM']
+endif
 if with_amdgpu_virtio
   libradeonsi_cflags += ['-DHAVE_AMDGPU_VIRTIO']
 endif

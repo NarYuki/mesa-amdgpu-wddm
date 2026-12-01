@@ -6,6 +6,7 @@
  */
 
 #include "drm-uapi/drm_fourcc.h"
+#include "util/memstream.h"
 #include "gfx/si_gfx.h"
 #include "si_pipe.h"
 #include "si_query.h"
@@ -749,7 +750,7 @@ static bool si_resource_get_param(struct pipe_screen *screen, struct pipe_contex
       if (!screen->resource_get_handle(screen, context, resource, &whandle, handle_usage))
          return false;
 
-      *value = whandle.handle;
+      *value = (uint64_t)(uintptr_t)whandle.handle;
       return true;
    case PIPE_RESOURCE_PARAM_LAYER_STRIDE:
       break;
@@ -975,11 +976,12 @@ void si_print_texture_info(struct si_screen *sscreen, struct si_texture *tex,
    u_log_printf(log, ", %s\n",
                 util_format_short_name(tex->buffer.b.b.format));
 
-   f = open_memstream(&surf_info, &surf_info_size);
-   if (!f)
+   struct u_memstream mem;
+   if (!u_memstream_open(&mem, &surf_info, &surf_info_size))
       return;
+   f = u_memstream_get(&mem);
    ac_surface_print_info(f, &sscreen->info, &tex->surface);
-   fclose(f);
+   u_memstream_close(&mem);
    u_log_printf(log, "%s", surf_info);
    free(surf_info);
 

@@ -4,8 +4,8 @@
 
 sym_config = configuration_data()
 
-foreach d : [[with_gallium_r300 or with_gallium_radeonsi or with_gallium_r600, 'radeon_drm_winsys_create'],
-             [with_gallium_radeonsi, 'amdgpu_winsys_create'],
+foreach d : [[with_gallium_r300 or (with_gallium_radeonsi and not with_radeonsi_wddm) or with_gallium_r600, 'radeon_drm_winsys_create'],
+             [with_gallium_radeonsi and not with_radeonsi_wddm, 'amdgpu_winsys_create'],
              [with_gallium_nouveau, 'nouveau_drm_screen_create'],
              [with_gallium_freedreno, 'fd_drm_screen_create_renderonly'],
              [amd_with_llvm and with_gallium_radeonsi, 'ac_init_shared_llvm_once']]
@@ -76,8 +76,10 @@ if with_gallium_asahi
 else
   driver_asahi = declare_dependency()
 endif
-if with_gallium_r300 or with_gallium_radeonsi or with_gallium_r600
+if with_gallium_r300 or with_gallium_r600 or (with_gallium_radeonsi and not with_radeonsi_wddm)
   subdir('winsys/radeon/drm')
+else
+  libradeonwinsys = []
 endif
 if with_gallium_r300
   subdir('drivers/r300')
@@ -89,7 +91,10 @@ if with_gallium_r600
 else
   driver_r600 = declare_dependency()
 endif
-if with_gallium_radeonsi
+if with_radeonsi_wddm
+  subdir('winsys/amdgpu/wddm')
+  subdir('drivers/radeonsi')
+elif with_gallium_radeonsi
   subdir('winsys/amdgpu/drm')
   subdir('drivers/radeonsi')
 else

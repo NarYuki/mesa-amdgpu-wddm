@@ -10,20 +10,25 @@ libgallium_d3d10_def = custom_target(
 )
 
 gallium_d3d10_name = get_option('gallium-d3d10-dll-name')
+if with_radeonsi_wddm
+  _d3d10_target_src = ['d3d10_radeonsi.c']
+  _d3d10_target_libs = [libgallium, libgalliumvl]
+  _d3d10_target_deps = [dep_ws2_32, idep_nir, driver_radeonsi, idep_mesautil, idep_xmlconfig]
+else
+  _d3d10_target_src = ['d3d10_gdi.c']
+  _d3d10_target_libs = [libgallium, libwsgdi]
+  _d3d10_target_deps = [dep_ws2_32, idep_nir, driver_swrast, idep_mesautil]
+endif
 libgallium_d3d10 = shared_library(
   gallium_d3d10_name,
-  ['d3d10_gdi.c'],
+  _d3d10_target_src,
   vs_module_defs : libgallium_d3d10_def,
   include_directories : [
     inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_d3d10umd, inc_gallium_winsys, inc_gallium_winsys_sw, inc_gallium_drivers, inc_winddk
   ],
   link_whole : [libd3d10umd],
-  link_with : [
-    libgallium, libwsgdi
-  ],
-  dependencies : [
-    dep_ws2_32, idep_nir, driver_swrast, idep_mesautil
-  ],
+  link_with : _d3d10_target_libs,
+  dependencies : _d3d10_target_deps,
   name_prefix: '',
   install : true,
 )

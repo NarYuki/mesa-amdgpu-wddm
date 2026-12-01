@@ -8,6 +8,7 @@
 #include "ac_cmdbuf_cp.h"
 #include "ac_nir.h"
 #include "ac_shader_util.h"
+#include "util/memstream.h"
 #include "nir.h"
 #include "nir_xfb_info.h"
 #include "nir_serialize.h"
@@ -2503,10 +2504,10 @@ static void si_build_shader_variant(struct si_shader *shader, int thread_index, 
    }
 
    if (shader->compiler_ctx_state.is_debug_context) {
-      FILE *f = open_memstream(&shader->shader_log, &shader->shader_log_size);
-      if (f) {
-         si_shader_dump(sscreen, shader, NULL, f, false);
-         fclose(f);
+      struct u_memstream mem;
+      if (u_memstream_open(&mem, &shader->shader_log, &shader->shader_log_size)) {
+         si_shader_dump(sscreen, shader, NULL, u_memstream_get(&mem), false);
+         u_memstream_close(&mem);
       }
    }
 

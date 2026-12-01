@@ -7,7 +7,9 @@
 #include <ctype.h>
 #include "si_pipe.h"
 #include "util/u_screen.h"
+#ifndef _WIN32
 #include <sys/utsname.h>
+#endif
 #include "drm-uapi/drm.h"
 
 static const char *si_get_vendor(struct pipe_screen *pscreen)
@@ -86,7 +88,9 @@ static void si_query_memory_info(struct pipe_screen *screen, struct pipe_memory_
 void si_init_renderer_string(struct si_screen *sscreen)
 {
    char first_name[256], second_name[32] = {}, kernel_version[128] = {};
+#ifndef _WIN32
    struct utsname uname_data;
+#endif
    const char *name = ac_get_family_name(sscreen->info.family);
 
    snprintf(first_name, sizeof(first_name), "%s", sscreen->info.marketing_name);
@@ -94,8 +98,12 @@ void si_init_renderer_string(struct si_screen *sscreen)
    for (unsigned i = 0; name[i] && i < ARRAY_SIZE(second_name) - 1; i++)
       second_name[i] = tolower(name[i]);
 
+#ifndef _WIN32
    if (uname(&uname_data) == 0)
       snprintf(kernel_version, sizeof(kernel_version), ", %s", uname_data.release);
+#else
+   snprintf(kernel_version, sizeof(kernel_version), ", WDDM");
+#endif
 
    const char *compiler_name =
 #if AMD_LLVM_AVAILABLE

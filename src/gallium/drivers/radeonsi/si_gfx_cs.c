@@ -45,7 +45,7 @@ static void si_dump_debug_log(struct si_context *sctx, bool sync)
     * the log buffer.
     */
    if (!sync)
-      usleep(1000000);
+      os_time_sleep(1000000);
 
    fprintf(stderr, "Reading shader log...\n");
 

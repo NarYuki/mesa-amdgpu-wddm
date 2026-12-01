@@ -228,6 +228,9 @@ if dep_elf.found()
     'ac_rtld.h',
     'ac_rgp_elf_object_pack.c',
   )
+elif with_radeonsi_wddm
+  # No libelf on Windows: radeonsi there is ACO-only (raw binaries), ELF loading fails cleanly.
+  amd_common_files += files('ac_rtld_stub.c', 'ac_rtld.h')
 endif
 
 idep_amd_generated_headers = declare_dependency(

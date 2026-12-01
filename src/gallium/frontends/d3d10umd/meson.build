@@ -1,6 +1,10 @@
 inc_d3d10umd = include_directories('.')
 _c_args_d3d10umd = []
 
+if with_radeonsi_wddm
+  _c_args_d3d10umd += '-DD3D10UMD_HW_SCREEN'
+endif
+
 if cc.get_argument_syntax() == 'gcc'
   _c_args_d3d10umd += '-Wno-unknown-pragmas'
 endif
