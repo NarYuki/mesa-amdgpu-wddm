@@ -2,18 +2,27 @@
  * Copyright © 2026 the ps4-uefi authors
  * SPDX-License-Identifier: MIT
  *
- * Buffers. Milestone 1: accessors only; creation/mapping are M2 (RADEONSI.md):
- * D3DKMTCreateAllocation2 with a bc250_alloc_blob, ReserveGpuVirtualAddress at a VA from
- * ws->heap / ws->heap_32bit, MapGpuVirtualAddress + MakeResident on the paging queue,
- * Lock2 for CPU maps -- the sequence radv_wddm2_bo.c uses.
+ * Buffers on the bc250kmd contract: CreateAllocation2 with a BC2A blob, MapGpuVirtualAddress
+ * (dxgkrnl picks the VA inside our heap range), MakeResident on the paging queue, a CPU wait
+ * on the paging fence, Lock2 for CPU access (kept mapped). Same sequence as the bc250 path of
+ * radv_wddm2_bo.c. Every BO stays resident for its lifetime (VM always valid).
+ *
+ * Only the D3DKMT function table is used, so tests/host_bo_test.c runs this file on Linux
+ * against a fake table.
  */
+#include <inttypes.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "amdgpu_wddm_winsys.h"
+#include "util/u_math.h"
 #include "util/u_memory.h"
+#include "util/os_time.h"
+#include "winsys/wddm2/radv_wddm2_bc250.h"
 
 struct amdgpu_wddm_bo {
    struct pb_buffer_lean base;
+   struct amdgpu_wddm_winsys *ws;
    uint64_t va;
    D3DKMT_HANDLE handle;
    void *map;
@@ -28,36 +37,229 @@ wbo(struct pb_buffer_lean *buf)
    return (struct amdgpu_wddm_bo *)buf;
 }
 
-static struct pb_buffer_lean *
-bo_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment,
-          enum radeon_bo_domain domain, enum radeon_bo_flag flags)
+/* Create-level private data that dxgkrnl passes to the KMD with every CreateAllocation;
+ * layout and checksum as radv_wddm2_bo.c sends them. */
+struct create_alloc_pdata {
+   uint32_t adapter_id;
+   uint32_t _dw1;
+   uint32_t flags; /* 0x80 */
+   uint32_t checksum;
+   uint32_t reserved[11];
+   uint32_t pdata_size;
+};
+
+static uint32_t
+checksum(const uint32_t *data, size_t dwords)
 {
-   fprintf(stderr, "amdgpu-wddm: buffer_create not implemented (M2)\n");
-   return NULL;
+   uint32_t acc[8] = {0};
+   for (size_t i = 0; i < dwords; i++)
+      acc[i % 8] += (uint32_t)i ^ data[i];
+   return acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7];
+}
+
+void
+amdgpu_wddm_fill_alloc_blob(struct bc250_alloc_blob *blob, uint64_t size, uint64_t alignment,
+                            enum radeon_bo_domain domain, enum radeon_bo_flag flags)
+{
+   memset(blob, 0, sizeof(*blob));
+   blob->magic = BC250_ALLOC_MAGIC;
+   blob->version = 2; /* v2: cache intent in gem_flags */
+   blob->size = sizeof(*blob);
+   blob->alloc_size = size;
+   blob->phys_alignment = alignment;
+   blob->preferred_heap = (domain & RADEON_DOMAIN_VRAM) ? BC250_HEAP_VRAM : BC250_HEAP_GTT;
+   /* AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED / NO_CPU_ACCESS / CPU_GTT_USWC */
+   if ((domain & RADEON_DOMAIN_VRAM) && !(flags & RADEON_FLAG_NO_CPU_ACCESS))
+      blob->gem_flags |= 1ull << 0;
+   if (flags & RADEON_FLAG_NO_CPU_ACCESS)
+      blob->gem_flags |= 1ull << 1;
+   if (flags & RADEON_FLAG_GTT_WC)
+      blob->gem_flags |= 1ull << 2;
+   blob->va_size = size;
+}
+
+static bool
+wait_paging(struct amdgpu_wddm_winsys *ws, uint64_t value)
+{
+   if (ws->paging_fence_cpu && *(volatile uint64_t *)ws->paging_fence_cpu >= value)
+      return true;
+   D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
+      .hDevice = ws->device,
+      .ObjectCount = 1,
+      .ObjectHandleArray = &ws->paging_fence,
+      .FenceValueArray = &value,
+   };
+   return NT_SUCCESS(ws->kmt.WaitForSynchronizationObjectFromCpu(&wait));
+}
+
+static void
+bo_unmap_cpu(struct amdgpu_wddm_bo *bo)
+{
+   if (!bo->map)
+      return;
+   D3DKMT_UNLOCK2 unlock = {.hDevice = bo->ws->device, .hAllocation = bo->handle};
+   bo->ws->kmt.Unlock2(&unlock);
+   bo->map = NULL;
 }
 
 static void
 bo_destroy(struct radeon_winsys *rws, struct pb_buffer_lean *buf)
 {
-   FREE(buf);
+   struct amdgpu_wddm_bo *bo = wbo(buf);
+   struct amdgpu_wddm_winsys *ws = bo->ws;
+
+   bo_unmap_cpu(bo);
+   if (bo->handle) {
+      D3DKMT_EVICT evict = {.hDevice = ws->device, .NumAllocations = 1, .AllocationList = &bo->handle};
+      ws->kmt.Evict(&evict);
+   }
+   if (bo->va) {
+      D3DKMT_FREEGPUVIRTUALADDRESS fr = {.hAdapter = ws->adapter, .BaseAddress = bo->va,
+                                         .Size = bo->base.size};
+      ws->kmt.FreeGpuVirtualAddress(&fr);
+   }
+   if (bo->handle) {
+      D3DKMT_DESTROYALLOCATION2 d = {.hDevice = ws->device, .phAllocationList = &bo->handle,
+                                     .AllocationCount = 1};
+      ws->kmt.DestroyAllocation2(&d);
+   }
+   FREE(bo);
+}
+
+static struct pb_buffer_lean *
+bo_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment,
+          enum radeon_bo_domain domain, enum radeon_bo_flag flags)
+{
+   struct amdgpu_wddm_winsys *ws = amdgpu_wddm_winsys(rws);
+   NTSTATUS st;
+
+   if (!size || (flags & (RADEON_FLAG_SPARSE | RADEON_FLAG_ENCRYPTED)))
+      return NULL; /* no sparse/TMZ on GFX7 */
+   if (!(domain & (RADEON_DOMAIN_VRAM | RADEON_DOMAIN_GTT)))
+      return NULL; /* GDS/OA: not on this contract */
+
+   uint64_t align = MAX2(alignment, 4096);
+   if ((domain & RADEON_DOMAIN_VRAM) && size >= 0x10000)
+      align = MAX2(align, 0x10000);
+   size = align64(size, align);
+
+   struct amdgpu_wddm_bo *bo = CALLOC_STRUCT(amdgpu_wddm_bo);
+   if (!bo)
+      return NULL;
+   pipe_reference_init(&bo->base.reference, 1);
+   bo->base.size = size;
+   bo->base.alignment_log2 = util_logbase2(align);
+   bo->base.placement = domain;
+   bo->ws = ws;
+   bo->initial_domain = domain;
+   bo->flags = flags;
+
+   struct bc250_alloc_blob blob;
+   amdgpu_wddm_fill_alloc_blob(&blob, size, align, domain, flags);
+
+   D3DDDI_ALLOCATIONINFO2 info = {
+      .pPrivateDriverData = &blob,
+      .PrivateDriverDataSize = sizeof(blob),
+      .VidPnSourceId = 0xffffffff,
+      .Priority = D3DDDI_ALLOCATIONPRIORITY_NORMAL,
+   };
+   struct create_alloc_pdata cpd = {.flags = 0x80, .pdata_size = sizeof(blob)};
+   cpd.checksum = checksum((const uint32_t *)&cpd, sizeof(cpd) / 4);
+   D3DKMT_CREATEALLOCATION ca = {
+      .hDevice = ws->device,
+      .pPrivateDriverData = &cpd,
+      .PrivateDriverDataSize = sizeof(cpd),
+      .NumAllocations = 1,
+      .pAllocationInfo2 = &info,
+   };
+   /* Same flags as the proven RADV bc250 path. */
+   ca.Flags.CreateResource = 1;
+   ca.Flags.CreateShared = !(flags & RADEON_FLAG_NO_INTERPROCESS_SHARING);
+   ca.Flags.NonSecure = 1;
+   st = ws->kmt.CreateAllocation2(&ca);
+   if (!NT_SUCCESS(st)) {
+      fprintf(stderr, "amdgpu-wddm: CreateAllocation2(%" PRIu64 ", dom %x) failed 0x%x\n", size,
+              domain, (unsigned)st);
+      FREE(bo);
+      return NULL;
+   }
+   bo->handle = info.hAllocation;
+
+   bool is32 = flags & RADEON_FLAG_32BIT;
+   D3DDDI_MAPGPUVIRTUALADDRESS map = {
+      .hPagingQueue = ws->paging_queue,
+      .MinimumAddress = is32 ? AMDGPU_WDDM_32BIT_HEAP_START : AMDGPU_WDDM_HEAP_START,
+      .MaximumAddress = (is32 ? AMDGPU_WDDM_HEAP_START : ws->va_top) - 1,
+      .hAllocation = bo->handle,
+      .SizeInPages = size / 4096,
+   };
+   map.Protection.Write = 1;
+   st = ws->kmt.MapGpuVirtualAddress(&map);
+   if (!NT_SUCCESS(st)) {
+      fprintf(stderr, "amdgpu-wddm: MapGpuVirtualAddress failed 0x%x\n", (unsigned)st);
+      goto fail;
+   }
+   bo->va = map.VirtualAddress;
+   uint64_t fence = map.PagingFenceValue;
+
+   D3DDDI_MAKERESIDENT mr = {
+      .hPagingQueue = ws->paging_queue,
+      .NumAllocations = 1,
+      .AllocationList = &bo->handle,
+   };
+   mr.Flags.MustSucceed = 1;
+   st = ws->kmt.MakeResident(&mr);
+   if (!NT_SUCCESS(st)) {
+      fprintf(stderr, "amdgpu-wddm: MakeResident failed 0x%x\n", (unsigned)st);
+      goto fail;
+   }
+   fence = MAX2(fence, mr.PagingFenceValue);
+   if (!wait_paging(ws, fence))
+      goto fail;
+
+   if (flags & RADEON_FLAG_CLEAR_VRAM) {
+      /* CPU clear for now; a GPU clear needs a context (M3). */
+      void *p = rws->buffer_map(rws, &bo->base, NULL, PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED);
+      if (p)
+         memset(p, 0, size);
+   }
+   return &bo->base;
+
+fail:
+   bo_destroy(rws, &bo->base);
+   return NULL;
 }
 
 static void *
 bo_map(struct radeon_winsys *rws, struct pb_buffer_lean *buf, struct radeon_cmdbuf *rcs,
        enum pipe_map_flags usage)
 {
-   return wbo(buf)->map;
+   struct amdgpu_wddm_bo *bo = wbo(buf);
+
+   if (bo->flags & RADEON_FLAG_NO_CPU_ACCESS)
+      return NULL;
+   /* TODO(M3): flush rcs if it references bo, and wait for the GPU unless UNSYNCHRONIZED. */
+   if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
+      rws->buffer_wait(rws, buf, OS_TIMEOUT_INFINITE, RADEON_USAGE_READWRITE);
+   if (!bo->map) {
+      D3DKMT_LOCK2 lock = {.hDevice = bo->ws->device, .hAllocation = bo->handle};
+      if (!NT_SUCCESS(bo->ws->kmt.Lock2(&lock)))
+         return NULL;
+      bo->map = lock.pData;
+   }
+   return bo->map;
 }
 
 static void
 bo_unmap(struct radeon_winsys *rws, struct pb_buffer_lean *buf)
 {
+   /* Persistent: Lock2 stays until destroy (radeonsi maps the same BOs over and over). */
 }
 
 static bool
 bo_wait(struct radeon_winsys *rws, struct pb_buffer_lean *buf, uint64_t timeout, unsigned usage)
 {
-   return true;
+   return true; /* TODO(M3): last-use fence of the submitting context */
 }
 
 static void
@@ -78,14 +280,13 @@ static struct pb_buffer_lean *
 bo_from_handle(struct radeon_winsys *rws, struct winsys_handle *whandle, unsigned vm_alignment,
                bool is_prime_linear_buffer)
 {
-   /* M5: open a shared WDDM resource (D3DKMTOpenResource2) for DWM redirection surfaces. */
-   return NULL;
+   return NULL; /* M5: OpenResource2 for DWM redirection surfaces */
 }
 
 static struct pb_buffer_lean *
 bo_from_ptr(struct radeon_winsys *rws, void *pointer, uint64_t size, enum radeon_bo_flag flags)
 {
-   return NULL; /* no userptr on WDDM */
+   return NULL; /* no userptr on the contract */
 }
 
 static bool bo_false(struct pb_buffer_lean *buf) { return false; }
@@ -101,13 +302,19 @@ static bool
 bo_commit(struct radeon_winsys *rws, struct pb_buffer_lean *buf, uint64_t offset, uint64_t size,
           bool commit)
 {
-   return false; /* no sparse on GFX7 */
+   return false;
 }
 
 static uint64_t bo_va(struct pb_buffer_lean *buf) { return wbo(buf)->va; }
 static unsigned bo_reloc_offset(struct pb_buffer_lean *buf) { return 0; }
 static enum radeon_bo_domain bo_domain(struct pb_buffer_lean *buf) { return wbo(buf)->initial_domain; }
 static enum radeon_bo_flag bo_flags(struct pb_buffer_lean *buf) { return wbo(buf)->flags; }
+
+uint32_t
+amdgpu_wddm_bo_handle(struct pb_buffer_lean *buf)
+{
+   return wbo(buf)->handle;
+}
 
 void
 amdgpu_wddm_bo_init_functions(struct amdgpu_wddm_winsys *ws)

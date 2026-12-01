@@ -9,10 +9,15 @@
 #ifndef AMDGPU_WDDM_KMT_H
 #define AMDGPU_WDDM_KMT_H
 
+#include <stdbool.h>
+#ifdef AMDGPU_WDDM_HOST_TEST
+/* Linux host test: only the fields the winsys touches (tests/host_kmt.h), no Windows SDK. */
+#include "host_kmt.h"
+#else
 #include <windows.h>
 #include <winternl.h>
 #include <d3dkmthk.h>
-#include <stdbool.h>
+#endif
 
 #define AMDGPU_WDDM_KMT_FUNCS(X)                                     \
    X(EnumAdapters2, D3DKMT_ENUMADAPTERS2 *)                          \

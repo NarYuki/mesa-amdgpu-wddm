@@ -6,8 +6,6 @@
 #define AMDGPU_WDDM_WINSYS_H
 
 #include "winsys/radeon_winsys.h"
-#include "util/simple_mtx.h"
-#include "util/vma.h"
 
 #include "amdgpu_wddm_public.h"
 #include "amdgpu_wddm_kmt.h"
@@ -15,9 +13,12 @@
 struct ac_addrlib;
 
 /* VA layout, identical to the RADV WDDM2 winsys on GFX6-8 (radv_wddm2_bo.h) so both UMDs
- * agree with the KMD's 40-bit VM: 32-bit heap at 4 GiB, general heap from 8 GiB. */
+ * agree with the KMD's 40-bit VM: 32-bit heap 4-8 GiB (address32_hi = 1), general heap from
+ * 8 GiB to the VM top. dxgkrnl picks the address inside the range (MapGpuVirtualAddress). */
 #define AMDGPU_WDDM_32BIT_HEAP_START 0x0000000100000000ull
 #define AMDGPU_WDDM_HEAP_START       0x0000000200000000ull
+#define AMDGPU_WDDM_GFX6_VM_TOP      (1ull << 40)
+#define AMDGPU_WDDM_GFX9_VM_TOP      (1ull << 45)
 
 struct amdgpu_wddm_winsys {
    struct radeon_winsys base;
@@ -36,9 +37,7 @@ struct amdgpu_wddm_winsys {
    D3DKMT_HANDLE paging_fence;
    uint64_t *paging_fence_cpu;
 
-   simple_mtx_t heap_mtx;
-   struct util_vma_heap heap;
-   struct util_vma_heap heap_32bit;
+   uint64_t va_top; /* end of the general heap */
 };
 
 static inline struct amdgpu_wddm_winsys *
@@ -47,6 +46,10 @@ amdgpu_wddm_winsys(struct radeon_winsys *ws)
    return (struct amdgpu_wddm_winsys *)ws;
 }
 
+struct bc250_alloc_blob;
+void amdgpu_wddm_fill_alloc_blob(struct bc250_alloc_blob *blob, uint64_t size, uint64_t alignment,
+                                 enum radeon_bo_domain domain, enum radeon_bo_flag flags);
+uint32_t amdgpu_wddm_bo_handle(struct pb_buffer_lean *buf);
 void amdgpu_wddm_bo_init_functions(struct amdgpu_wddm_winsys *ws);
 void amdgpu_wddm_cs_init_functions(struct amdgpu_wddm_winsys *ws);
 void amdgpu_wddm_surface_init_functions(struct amdgpu_wddm_winsys *ws);

@@ -18,3 +18,16 @@ libamdgpuwinsys = static_library(
   link_with : libamdgpu_addrlib,
   dependencies : [idep_amd_generated_headers, idep_mesautil],
 )
+
+# On-console winsys test (ps4-uefi windows/ps4gpu/umd/RADEONSI.md, M2): rsitest.exe bo
+rsitest = executable(
+  'rsitest',
+  files('tests/rsitest.c'),
+  include_directories : [
+    inc_amd, inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_amd_common,
+    include_directories('.', '../../../../amd/vulkan'),
+  ],
+  link_with : [libamdgpuwinsys, libamd_common, libamdgpu_addrlib],
+  dependencies : [idep_amd_generated_headers, idep_mesautil],
+  build_by_default : false,
+)

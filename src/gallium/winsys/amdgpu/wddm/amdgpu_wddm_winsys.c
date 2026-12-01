@@ -85,10 +85,10 @@ amdgpu_wddm_winsys_destroy(struct radeon_winsys *rws)
 
    if (ws->addrlib)
       ac_addrlib_destroy(ws->addrlib);
-   util_vma_heap_finish(&ws->heap);
-   util_vma_heap_finish(&ws->heap_32bit);
-   simple_mtx_destroy(&ws->heap_mtx);
-
+   if (ws->paging_queue) {
+      D3DDDI_DESTROYPAGINGQUEUE p = {.hPagingQueue = ws->paging_queue};
+      ws->kmt.DestroyPagingQueue(&p);
+   }
    if (ws->device) {
       D3DKMT_DESTROYDEVICE d = {.hDevice = ws->device};
       ws->kmt.DestroyDevice(&d);
@@ -170,10 +170,6 @@ amdgpu_wddm_winsys_create(const struct amdgpu_wddm_adapter *adapter,
    if (!ws)
       return NULL;
    pipe_reference_init(&ws->reference, 1);
-   simple_mtx_init(&ws->heap_mtx, mtx_plain);
-   util_vma_heap_init(&ws->heap_32bit, AMDGPU_WDDM_32BIT_HEAP_START, 1ull << 32);
-   /* General heap: 8 GiB up to the top of the 40-bit GFX6-8 VM; widened below for GFX9+. */
-   util_vma_heap_init(&ws->heap, AMDGPU_WDDM_HEAP_START, (1ull << 40) - AMDGPU_WDDM_HEAP_START);
 
    if (!amdgpu_wddm_kmt_load(&ws->kmt))
       goto fail;
@@ -193,10 +189,8 @@ amdgpu_wddm_winsys_create(const struct amdgpu_wddm_adapter *adapter,
    snprintf(ws->info.marketing_name, sizeof(ws->info.marketing_name), "%s",
             ws->info.family == CHIP_LIVERPOOL ? "AMD Radeon (PS4 Liverpool)" : "AMD BC-250");
 
-   if (ws->info.gfx_level >= GFX9) {
-      util_vma_heap_finish(&ws->heap);
-      util_vma_heap_init(&ws->heap, AMDGPU_WDDM_HEAP_START, (1ull << 45) - AMDGPU_WDDM_HEAP_START);
-   }
+   ws->va_top = ws->info.gfx_level >= GFX9 ? AMDGPU_WDDM_GFX9_VM_TOP : AMDGPU_WDDM_GFX6_VM_TOP;
+
 
    ws->addrlib = ac_addrlib_create(&ws->info, &ws->max_alignment);
    if (!ws->addrlib)
@@ -206,8 +200,15 @@ amdgpu_wddm_winsys_create(const struct amdgpu_wddm_adapter *adapter,
    if (!NT_SUCCESS(ws->kmt.CreateDevice(&cd)))
       goto fail;
    ws->device = cd.hDevice;
-   /* TODO(M2): paging queue + fence (D3DKMTCreatePagingQueue) for MapGpuVirtualAddress /
-    * MakeResident, as radv_wddm2_winsys_create does; or the runtime's, when hosted. */
+   /* Paging queue + its monitored fence: MapGpuVirtualAddress / MakeResident complete on it. */
+   D3DKMT_CREATEPAGINGQUEUE pq = {.hDevice = ws->device};
+   if (!NT_SUCCESS(ws->kmt.CreatePagingQueue(&pq))) {
+      fprintf(stderr, "amdgpu-wddm: CreatePagingQueue failed\n");
+      goto fail;
+   }
+   ws->paging_queue = pq.hPagingQueue;
+   ws->paging_fence = pq.hSyncObject;
+   ws->paging_fence_cpu = (uint64_t *)pq.FenceValueCPUVirtualAddress;
 
    ws->base.unref = amdgpu_wddm_winsys_unref;
    ws->base.destroy = amdgpu_wddm_winsys_destroy;
@@ -220,9 +221,12 @@ amdgpu_wddm_winsys_create(const struct amdgpu_wddm_adapter *adapter,
    amdgpu_wddm_cs_init_functions(ws);
    amdgpu_wddm_surface_init_functions(ws);
 
-   ws->base.screen = screen_create(&ws->base, config, debug_flags);
-   if (!ws->base.screen)
-      goto fail;
+   /* screen_create == NULL: winsys only (tests/rsitest.c). */
+   if (screen_create) {
+      ws->base.screen = screen_create(&ws->base, config, debug_flags);
+      if (!ws->base.screen)
+         goto fail;
+   }
    return &ws->base;
 
 fail:
