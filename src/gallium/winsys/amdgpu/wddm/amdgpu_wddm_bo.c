@@ -154,6 +154,13 @@ bo_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment,
    bo->initial_domain = domain;
    bo->flags = flags;
 
+   /* Mappable VRAM: see the CreateAllocation2 fallback below. */
+   bool mappable_vram = (domain & RADEON_DOMAIN_VRAM) && !(flags & RADEON_FLAG_NO_CPU_ACCESS);
+   if (mappable_vram && ws->vram_cpu_refused) {
+      domain = RADEON_DOMAIN_GTT;
+      bo->initial_domain = bo->base.placement = domain;
+      mappable_vram = false;
+   }
    struct bc250_alloc_blob blob;
    amdgpu_wddm_fill_alloc_blob(&blob, size, align, domain, flags);
 
@@ -177,6 +184,17 @@ bo_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment,
    ca.Flags.CreateShared = !(flags & RADEON_FLAG_NO_INTERPROCESS_SHARING);
    ca.Flags.NonSecure = 1;
    st = ws->kmt.CreateAllocation2(&ca);
+   if (st == (NTSTATUS)0xC000000D && mappable_vram) {
+      /* The ps4gpu KMD (Liverpool) refuses CPU-visible VRAM with STATUS_INVALID_PARAMETER (rsitest
+       * on the console, 2026-12-02); GPU-only VRAM and CPU-visible GTT are accepted. CPU reads of
+       * Liverpool VRAM run at a few MB/s anyway, so mappable BOs go to GTT from here on. */
+      fprintf(stderr, "amdgpu-wddm: CPU-visible VRAM refused by the KMD, mappable BOs use GTT\n");
+      ws->vram_cpu_refused = true;
+      domain = RADEON_DOMAIN_GTT;
+      bo->initial_domain = bo->base.placement = domain;
+      amdgpu_wddm_fill_alloc_blob(&blob, size, align, domain, flags);
+      st = ws->kmt.CreateAllocation2(&ca);
+   }
    if (!NT_SUCCESS(st)) {
       fprintf(stderr, "amdgpu-wddm: CreateAllocation2(%" PRIu64 ", dom %x) failed 0x%x\n", size,
               domain, (unsigned)st);

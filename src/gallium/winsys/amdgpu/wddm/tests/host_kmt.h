@@ -20,7 +20,8 @@ typedef struct { uint32_t LowPart; int32_t HighPart; } LUID;
 #define NT_SUCCESS(s) ((NTSTATUS)(s) >= 0)
 #define STATUS_SUCCESS 0
 #define D3DDDI_ALLOCATIONPRIORITY_NORMAL 0x78000000
-typedef enum { KMTQAITYPE_UMDRIVERPRIVATE = 0 } KMTQUERYADAPTERINFOTYPE;
+typedef enum { KMTQAITYPE_UMDRIVERPRIVATE = 0, KMTQAITYPE_GETSEGMENTSIZE = 3 } KMTQUERYADAPTERINFOTYPE;
+typedef struct { uint64_t DedicatedVideoMemorySize, DedicatedSystemMemorySize, SharedSystemMemorySize; } D3DKMT_SEGMENTSIZEINFO;
 typedef enum { D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL = 0, D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL = 1 } D3DKMT_MEMORY_SEGMENT_GROUP;
 
 typedef struct { D3DKMT_HANDLE hAdapter; LUID AdapterLuid; UINT NumOfSources; int bPrecisePresentRegionsPreferred; } D3DKMT_ADAPTERINFO;

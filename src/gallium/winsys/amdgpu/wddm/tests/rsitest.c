@@ -43,7 +43,7 @@ test_bo(struct radeon_winsys *rws, unsigned count)
       {RADEON_DOMAIN_VRAM, RADEON_FLAG_32BIT, "vram-32bit"},
       {RADEON_DOMAIN_VRAM, RADEON_FLAG_NO_CPU_ACCESS, "vram-nocpu"},
    };
-   unsigned fails = 0, made = 0;
+   unsigned fails = 0, made = 0, in_gtt = 0;
    struct pb_buffer_lean **live = calloc(64, sizeof(*live));
 
    out("adapter luid %08x:%08x, %s, gfx_level %u, vram %" PRIu64 " MiB, gtt %" PRIu64 " MiB\n",
@@ -62,6 +62,8 @@ test_bo(struct radeon_winsys *rws, unsigned count)
          continue;
       }
       made++;
+      if ((kinds[k].dom & RADEON_DOMAIN_VRAM) && rws->buffer_get_initial_domain(b) == RADEON_DOMAIN_GTT)
+         in_gtt++;
       uint64_t va = rws->buffer_get_virtual_address(b);
       bool is32 = kinds[k].flags & RADEON_FLAG_32BIT;
       uint64_t lo = is32 ? AMDGPU_WDDM_32BIT_HEAP_START : AMDGPU_WDDM_HEAP_START;
@@ -104,7 +106,8 @@ test_bo(struct radeon_winsys *rws, unsigned count)
       if (live[s])
          rws->buffer_destroy(rws, live[s]);
    free(live);
-   out("created %u of %u BOs, %u failures\n", made, count, fails);
+   out("created %u of %u BOs, %u failures; %u VRAM requests placed in GTT (KMD refused CPU-visible VRAM: %s)\n",
+       made, count, fails, in_gtt, ws->vram_cpu_refused ? "yes" : "no");
    return fails ? 1 : 0;
 }
 

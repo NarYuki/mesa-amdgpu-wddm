@@ -184,6 +184,18 @@ amdgpu_wddm_winsys_create(const struct amdgpu_wddm_adapter *adapter,
       fprintf(stderr, "amdgpu-wddm: caps blob refused\n");
       goto fail;
    }
+   /* GTT: the caps blob's GTT word is 0 on this KMD by design (wddm.c VramPatchCaps: "the winsys
+    * must use GETSEGMENTSIZE's SharedSystemMemorySize"), as RADV's fill_gpu_info does. Liverpool is
+    * an APU, so ac_fill_memory_info took max_heap_size_kb from that 0 too. */
+   if (!ws->info.gart_size_kb) {
+      D3DKMT_SEGMENTSIZEINFO seg = {0};
+      D3DKMT_QUERYADAPTERINFO q = {.hAdapter = ws->adapter, .Type = KMTQAITYPE_GETSEGMENTSIZE,
+                                   .pPrivateDriverData = &seg, .PrivateDriverDataSize = sizeof(seg)};
+      if (NT_SUCCESS(ws->kmt.QueryAdapterInfo(&q)))
+         ws->info.gart_size_kb = (uint32_t)MIN2(seg.SharedSystemMemorySize / 1024, UINT32_MAX);
+      if (!ws->info.has_dedicated_vram)
+         ws->info.max_heap_size_kb = ws->info.gart_size_kb;
+   }
    ws->info.valid_luid = true;
    memcpy(ws->info.luid, &ws->luid, sizeof(ws->info.luid));
    snprintf(ws->info.marketing_name, sizeof(ws->info.marketing_name), "%s",

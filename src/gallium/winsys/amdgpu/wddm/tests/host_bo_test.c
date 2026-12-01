@@ -33,6 +33,7 @@ static D3DKMT_HANDLE last_destroyed;
 static uint32_t next_handle = 0x40000000;
 static uint64_t next_va_32 = 0x100000000ull, next_va = 0x200000000ull, paging_value;
 static NTSTATUS fail_create, fail_resident;
+static int refuse_cpu_vram; /* the Liverpool KMD: CPU-visible VRAM -> STATUS_INVALID_PARAMETER */
 static void *storage[64];
 static unsigned live_allocs;
 
@@ -43,6 +44,11 @@ static NTSTATUS f_create(D3DKMT_CREATEALLOCATION *a)
    t("create");
    if (fail_create)
       return fail_create;
+   {
+      const struct bc250_alloc_blob *bl = a->pAllocationInfo2[0].pPrivateDriverData;
+      if (refuse_cpu_vram && bl->preferred_heap == BC250_HEAP_VRAM && !(bl->gem_flags & 2))
+         return (NTSTATUS)0xC000000D;
+   }
    memcpy(&last_blob, a->pAllocationInfo2[0].pPrivateDriverData, sizeof(last_blob));
    memcpy(last_cpd, a->pPrivateDriverData, sizeof(last_cpd));
    CHECK(a->NumAllocations == 1 && a->pAllocationInfo2[0].PrivateDriverDataSize == sizeof(last_blob));
@@ -207,6 +213,27 @@ main(void)
    CHECK(rws->buffer_create(rws, 0, 4096, RADEON_DOMAIN_GTT, 0) == NULL);
    CHECK(rws->buffer_create(rws, 4096, 4096, RADEON_DOMAIN_GTT, RADEON_FLAG_SPARSE) == NULL);
    CHECK(rws->buffer_create(rws, 4096, 4096, RADEON_DOMAIN_GDS, 0) == NULL);
+
+   /* 11. KMD refuses CPU-visible VRAM: fall back to GTT once, then go straight to GTT */
+   refuse_cpu_vram = 1;
+   trace[0] = 0;
+   b = rws->buffer_create(rws, 65536, 4096, RADEON_DOMAIN_VRAM, 0);
+   CHECK(b && !strcmp(trace, "create create map resident wait "));
+   CHECK(b && rws->buffer_get_initial_domain(b) == RADEON_DOMAIN_GTT && last_blob.preferred_heap == BC250_HEAP_GTT);
+   CHECK(b && rws->buffer_map(rws, b, NULL, PIPE_MAP_WRITE) != NULL);
+   if (b)
+      rws->buffer_destroy(rws, b);
+   trace[0] = 0;
+   b = rws->buffer_create(rws, 4096, 4096, RADEON_DOMAIN_VRAM, RADEON_FLAG_32BIT);
+   CHECK(b && !strcmp(trace, "create map resident wait ") && last_blob.preferred_heap == BC250_HEAP_GTT);
+   CHECK(b && rws->buffer_get_virtual_address(b) >> 32 == 1);
+   if (b)
+      rws->buffer_destroy(rws, b);
+   b = rws->buffer_create(rws, 4096, 4096, RADEON_DOMAIN_VRAM, RADEON_FLAG_NO_CPU_ACCESS);
+   CHECK(b && rws->buffer_get_initial_domain(b) == RADEON_DOMAIN_VRAM && last_blob.preferred_heap == BC250_HEAP_VRAM);
+   if (b)
+      rws->buffer_destroy(rws, b);
+   refuse_cpu_vram = 0;
 
    CHECK(live_allocs == 0);
    free(ws);

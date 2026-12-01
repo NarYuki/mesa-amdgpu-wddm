@@ -38,6 +38,7 @@ struct amdgpu_wddm_winsys {
    uint64_t *paging_fence_cpu;
 
    uint64_t va_top; /* end of the general heap */
+   bool vram_cpu_refused; /* KMD refused CPU-visible VRAM once: mappable BOs go to GTT */
 };
 
 static inline struct amdgpu_wddm_winsys *
