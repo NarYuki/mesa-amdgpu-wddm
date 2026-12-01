@@ -12,6 +12,11 @@
 
 #include "amdgpu_wddm_winsys.h"
 #include "winsys/wddm2/radv_wddm2_bc250.h"
+#include "sid.h"
+
+/* Host link stubs: the debug reference describer (debug builds only). */
+void debug_describe_reference(char *buf, const struct pipe_reference *ptr);
+void debug_describe_reference(char *buf, const struct pipe_reference *ptr) { buf[0] = 0; }
 
 static int failures;
 #define CHECK(c)                                                                                  \
@@ -105,6 +110,54 @@ static NTSTATUS f_free(const D3DKMT_FREEGPUVIRTUALADDRESS *f)
    return 0;
 }
 
+/* ---- contexts, submission, monitored fence ---- */
+static struct bc250_context_blob last_ctx_blob;
+static struct bc250_submit_blob last_submit;
+static D3DKMT_SUBMITCOMMAND last_sc;
+static uint32_t last_ib[64];
+static uint64_t fence_cell;      /* the monitored fence's CPU-visible value */
+static uint64_t last_signal;
+static int gpu_hung;             /* 1: signals queue up but the "GPU" never reaches them */
+static unsigned submits, ctx_live, sync_live;
+
+static NTSTATUS f_ctx(D3DKMT_CREATECONTEXTVIRTUAL *c)
+{
+   t("ctx");
+   memcpy(&last_ctx_blob, c->pPrivateDriverData, sizeof(last_ctx_blob));
+   CHECK(c->PrivateDriverDataSize == 80 && c->NodeOrdinal == 0 && c->hDevice == 0x22);
+   c->hContext = 0x500;
+   ctx_live++;
+   return 0;
+}
+static NTSTATUS f_ctx_destroy(const D3DKMT_DESTROYCONTEXT *d) { t("ctxfree"); ctx_live--; return 0; }
+static NTSTATUS f_sync(D3DKMT_CREATESYNCHRONIZATIONOBJECT2 *c)
+{
+   t("sync");
+   CHECK(c->Info.Type == D3DDDI_MONITORED_FENCE);
+   c->hSyncObject = 0x600;
+   c->Info.MonitoredFence.FenceValueCPUVirtualAddress = &fence_cell;
+   sync_live++;
+   return 0;
+}
+static NTSTATUS f_sync_destroy(const D3DKMT_DESTROYSYNCHRONIZATIONOBJECT *d) { t("syncfree"); sync_live--; return 0; }
+static NTSTATUS f_submit(const D3DKMT_SUBMITCOMMAND *sc)
+{
+   t("submit");
+   submits++;
+   last_sc = *sc;
+   memcpy(&last_submit, sc->pPrivateDriverData, sizeof(last_submit));
+   return 0;
+}
+static NTSTATUS f_signal(const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 *sg)
+{
+   t("signal");
+   CHECK(sg->ObjectCount == 1 && sg->ObjectHandleArray[0] == 0x600 && sg->BroadcastContextArray[0] == 0x500);
+   last_signal = sg->MonitoredFenceValueArray[0];
+   if (!gpu_hung)
+      fence_cell = last_signal;
+   return 0;
+}
+
 static struct amdgpu_wddm_winsys *
 make_ws(void)
 {
@@ -118,6 +171,13 @@ make_ws(void)
    ws->kmt.Unlock2 = f_unlock;
    ws->kmt.Evict = f_evict;
    ws->kmt.FreeGpuVirtualAddress = f_free;
+   ws->kmt.CreateContextVirtual = f_ctx;
+   ws->kmt.DestroyContext = f_ctx_destroy;
+   ws->kmt.CreateSynchronizationObject2 = f_sync;
+   ws->kmt.DestroySynchronizationObject = f_sync_destroy;
+   ws->kmt.SubmitCommand = f_submit;
+   ws->kmt.SignalSynchronizationObjectFromGpu2 = f_signal;
+   ws->info.ip[AMD_IP_GFX].ib_pad_dw_mask = 7;
    ws->adapter = 0x11;
    ws->device = 0x22;
    ws->paging_queue = 0x33;
@@ -125,7 +185,113 @@ make_ws(void)
    ws->va_top = AMDGPU_WDDM_GFX6_VM_TOP;
    ws->info.gfx_level = GFX7;
    amdgpu_wddm_bo_init_functions(ws);
+   amdgpu_wddm_cs_init_functions(ws);
    return ws;
+}
+
+static unsigned flush_cb_calls;
+static struct radeon_cmdbuf *flush_cb_cs;
+static struct radeon_winsys *flush_cb_ws;
+static void
+flush_cb(void *ctx, unsigned flags, struct pipe_fence_handle **fence)
+{
+   flush_cb_calls++;
+   flush_cb_ws->cs_flush(flush_cb_cs, flags, fence);
+}
+
+static void
+test_cs(struct amdgpu_wddm_winsys *ws)
+{
+   struct radeon_winsys *rws = &ws->base;
+   struct radeon_cmdbuf cs;
+   struct pipe_fence_handle *f = NULL, *f2 = NULL;
+
+   /* 12. context: BC2C v2, GFX on node 0, plus a monitored fence */
+   trace[0] = 0;
+   struct radeon_winsys_ctx *ctx = rws->ctx_create(rws, 0);
+   CHECK(ctx && !strcmp(trace, "ctx sync "));
+   CHECK(last_ctx_blob.magic == BC250_CONTEXT_MAGIC && last_ctx_blob.version == 2 &&
+         last_ctx_blob.size == 80 && last_ctx_blob.ip_type == BC250_IP_GFX && last_ctx_blob.node_ordinal == 0);
+   CHECK(!rws->cs_create(&cs, ctx, AMD_IP_COMPUTE, NULL, NULL)); /* GFX only */
+   flush_cb_cs = &cs;
+   flush_cb_ws = rws;
+   CHECK(rws->cs_create(&cs, ctx, AMD_IP_GFX, flush_cb, NULL));
+   CHECK(cs.current.max_dw > 1000 && cs.current.cdw == 0);
+
+   /* 13. one IB: padded, copied into a GTT IB BO, BC2S blob, fence signalled after it */
+   struct pb_buffer_lean *dst = rws->buffer_create(rws, 4096, 4096, RADEON_DOMAIN_GTT, 0);
+   CHECK(dst);
+   rws->cs_add_buffer(&cs, dst, RADEON_USAGE_WRITE, RADEON_DOMAIN_GTT);
+   CHECK(rws->cs_add_buffer(&cs, dst, RADEON_USAGE_READ, RADEON_DOMAIN_GTT) == 0);
+   CHECK(rws->cs_is_buffer_referenced(&cs, dst, RADEON_USAGE_READWRITE));
+   radeon_emit(&cs, 0xc0013700);
+   radeon_emit(&cs, 0x11111111);
+   radeon_emit(&cs, 0x22222222);
+   trace[0] = 0;
+   CHECK(rws->cs_flush(&cs, 0, &f) == 0 && f);
+   CHECK(strstr(trace, "submit signal ") != NULL);
+   CHECK(last_submit.magic == BC250_SUBMIT_MAGIC && last_submit.num_ibs == 1 &&
+         last_submit.ip_type == BC250_IP_GFX && last_submit.size == 72);
+   CHECK(last_submit.ib[0].ib_bytes == 32 && last_sc.CommandLength == 32); /* 3 dw padded to 8 */
+   CHECK(last_sc.Commands == last_submit.ib[0].va_start && last_sc.BroadcastContextCount == 1 &&
+         last_sc.BroadcastContext[0] == 0x500);
+   {
+      uint32_t *ib = storage[next_handle & 63]; /* the IB BO is the newest allocation */
+      CHECK(ib[0] == 0xc0013700 && ib[2] == 0x22222222 && ib[3] == PKT3(PKT3_NOP, 3, 0));
+   }
+   CHECK(last_signal == 1 && rws->fence_wait(rws, f, 0));
+   CHECK(!rws->cs_is_buffer_referenced(&cs, dst, RADEON_USAGE_READWRITE));
+   CHECK(rws->buffer_wait(rws, dst, 0, RADEON_USAGE_READWRITE));
+   CHECK(cs.current.cdw == 0);
+
+   /* 14. hung GPU: bounded waits fail instead of blocking, then complete */
+   gpu_hung = 1;
+   rws->cs_add_buffer(&cs, dst, RADEON_USAGE_WRITE, RADEON_DOMAIN_GTT);
+   radeon_emit(&cs, PKT3(PKT3_NOP, 0, 0));
+   radeon_emit(&cs, 0);
+   CHECK(rws->cs_flush(&cs, 0, &f2) == 0 && f2 && last_signal == 2);
+   CHECK(!rws->fence_wait(rws, f2, 0));
+   CHECK(!rws->fence_wait(rws, f2, 20 * 1000 * 1000)); /* 20 ms */
+   CHECK(!rws->buffer_wait(rws, dst, 0, RADEON_USAGE_READWRITE));
+   CHECK(rws->buffer_map(rws, dst, NULL, PIPE_MAP_READ | PIPE_MAP_DONTBLOCK) == NULL);
+   CHECK(rws->fence_wait(rws, f, 0)); /* the earlier fence is still done */
+   fence_cell = 2;
+   gpu_hung = 0;
+   CHECK(rws->fence_wait(rws, f2, 1000000) && rws->buffer_wait(rws, dst, 0, RADEON_USAGE_READWRITE));
+
+   /* 15. mapping a BO the CS references flushes it through the driver's callback */
+   rws->cs_add_buffer(&cs, dst, RADEON_USAGE_WRITE, RADEON_DOMAIN_GTT);
+   radeon_emit(&cs, PKT3(PKT3_NOP, 0, 0));
+   radeon_emit(&cs, 0);
+   flush_cb_calls = 0;
+   CHECK(rws->buffer_map(rws, dst, &cs, PIPE_MAP_READ) != NULL);
+   CHECK(flush_cb_calls == 1 && last_signal == 3 && cs.current.cdw == 0);
+
+   /* 16. empty flush: no submit, the last fence stands for it */
+   unsigned before = submits;
+   rws->fence_reference(rws, &f, NULL);
+   CHECK(rws->cs_flush(&cs, 0, &f) == 0 && f && submits == before && rws->fence_wait(rws, f, 0));
+
+   /* 17. deferred fence: not done before its flush, done after */
+   struct pipe_fence_handle *nf = rws->cs_get_next_fence(&cs);
+   CHECK(nf && !rws->fence_wait(rws, nf, 1000));
+   radeon_emit(&cs, PKT3(PKT3_NOP, 0, 0));
+   radeon_emit(&cs, 0);
+   rws->fence_reference(rws, &f2, NULL);
+   CHECK(rws->cs_flush(&cs, 0, &f2) == 0 && f2 == nf && rws->fence_wait(rws, nf, 0));
+
+   /* 18. check_space grows the CPU buffer and refuses beyond the IB_SIZE field */
+   CHECK(rws->cs_check_space(&cs, 100000) && cs.current.max_dw >= 100000);
+   CHECK(!rws->cs_check_space(&cs, 1u << 20));
+
+   /* teardown: everything released, the context last (fences hold it) */
+   rws->fence_reference(rws, &nf, NULL);
+   rws->fence_reference(rws, &f, NULL);
+   rws->fence_reference(rws, &f2, NULL);
+   rws->cs_destroy(&cs);
+   rws->buffer_destroy(rws, dst);
+   rws->ctx_destroy(ctx);
+   CHECK(ctx_live == 0 && sync_live == 0);
 }
 
 int
@@ -234,6 +400,8 @@ main(void)
    if (b)
       rws->buffer_destroy(rws, b);
    refuse_cpu_vram = 0;
+
+   test_cs(ws);
 
    CHECK(live_allocs == 0);
    free(ws);

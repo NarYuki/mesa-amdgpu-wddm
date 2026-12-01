@@ -20,21 +20,10 @@
 #include "util/os_time.h"
 #include "winsys/wddm2/radv_wddm2_bc250.h"
 
-struct amdgpu_wddm_bo {
-   struct pb_buffer_lean base;
-   struct amdgpu_wddm_winsys *ws;
-   uint64_t va;
-   D3DKMT_HANDLE handle;
-   void *map;
-   enum radeon_bo_domain initial_domain;
-   enum radeon_bo_flag flags;
-   struct radeon_bo_metadata md;
-};
-
 static inline struct amdgpu_wddm_bo *
 wbo(struct pb_buffer_lean *buf)
 {
-   return (struct amdgpu_wddm_bo *)buf;
+   return amdgpu_wddm_bo(buf);
 }
 
 /* Create-level private data that dxgkrnl passes to the KMD with every CreateAllocation;
@@ -108,6 +97,11 @@ bo_destroy(struct radeon_winsys *rws, struct pb_buffer_lean *buf)
    struct amdgpu_wddm_bo *bo = wbo(buf);
    struct amdgpu_wddm_winsys *ws = bo->ws;
 
+   /* radeonsi drops its last reference while the GPU may still use the BO. */
+   if (bo->last_fence) {
+      amdgpu_wddm_fence_wait(ws, bo->last_fence, OS_TIMEOUT_INFINITE);
+      amdgpu_wddm_fence_ref(&bo->last_fence, NULL);
+   }
    bo_unmap_cpu(bo);
    if (bo->handle) {
       D3DKMT_EVICT evict = {.hDevice = ws->device, .NumAllocations = 1, .AllocationList = &bo->handle};
@@ -256,9 +250,16 @@ bo_map(struct radeon_winsys *rws, struct pb_buffer_lean *buf, struct radeon_cmdb
 
    if (bo->flags & RADEON_FLAG_NO_CPU_ACCESS)
       return NULL;
-   /* TODO(M3): flush rcs if it references bo, and wait for the GPU unless UNSYNCHRONIZED. */
-   if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
-      rws->buffer_wait(rws, buf, OS_TIMEOUT_INFINITE, RADEON_USAGE_READWRITE);
+   if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
+      if (rcs && rws->cs_is_buffer_referenced(rcs, buf, RADEON_USAGE_READWRITE)) {
+         if (usage & PIPE_MAP_DONTBLOCK)
+            return NULL;
+         amdgpu_wddm_cs_flush_for_map(rcs);
+      }
+      if (!rws->buffer_wait(rws, buf, (usage & PIPE_MAP_DONTBLOCK) ? 0 : OS_TIMEOUT_INFINITE,
+                            RADEON_USAGE_READWRITE))
+         return NULL;
+   }
    if (!bo->map) {
       D3DKMT_LOCK2 lock = {.hDevice = bo->ws->device, .hAllocation = bo->handle};
       if (!NT_SUCCESS(bo->ws->kmt.Lock2(&lock)))
@@ -277,7 +278,14 @@ bo_unmap(struct radeon_winsys *rws, struct pb_buffer_lean *buf)
 static bool
 bo_wait(struct radeon_winsys *rws, struct pb_buffer_lean *buf, uint64_t timeout, unsigned usage)
 {
-   return true; /* TODO(M3): last-use fence of the submitting context */
+   struct amdgpu_wddm_bo *bo = wbo(buf);
+   /* Read/write usage is not tracked separately: any GPU use counts. */
+   if (!bo->last_fence)
+      return true;
+   if (!amdgpu_wddm_fence_wait(bo->ws, bo->last_fence, timeout))
+      return false;
+   amdgpu_wddm_fence_ref(&bo->last_fence, NULL);
+   return true;
 }
 
 static void

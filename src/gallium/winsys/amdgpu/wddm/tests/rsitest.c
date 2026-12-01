@@ -4,8 +4,12 @@
  *
  * On-console test of the radeonsi WDDM winsys, without radeonsi or the D3D runtime.
  *   rsitest.exe bo [count]     create/map/write/read/free `count` BOs (default 1000)
+ *   rsitest.exe ib [count]     GFX submissions: a NOP IB, one WRITE_DATA IB, then `count`
+ *                              (default 100) WRITE_DATA IBs, each checked by CPU readback.
+ *                              Every fence wait is bounded (2 s): a GPU hang prints FAIL and
+ *                              exits instead of freezing.
  * Prints one line per phase and a final "rsitest bo: PASS|FAIL"; exit code 0 on PASS.
- * The verdict is also written to rsitest_bo.txt next to the working directory.
+ * The verdict is also written to rsitest_<mode>.txt in the working directory.
  */
 #include <inttypes.h>
 #include <stdarg.h>
@@ -14,6 +18,9 @@
 #include <string.h>
 
 #include "amdgpu_wddm_winsys.h"
+#include "ac_cmdbuf_cp.h"
+#include "sid.h"
+#include "util/os_time.h"
 
 static FILE *vlog;
 static void
@@ -111,24 +118,128 @@ test_bo(struct radeon_winsys *rws, unsigned count)
    return fails ? 1 : 0;
 }
 
+#define IB_TIMEOUT_NS (2ull * 1000 * 1000 * 1000)
+
+/* Bounded wait; on timeout the process exits without teardown (teardown would wait forever). */
+static void
+wait_or_die(struct radeon_winsys *rws, struct pipe_fence_handle *f, const char *what)
+{
+   int64_t t0 = os_time_get_nano();
+   if (!f) {
+      out("FAIL %s: no fence (submit failed)\nrsitest ib: FAIL\n", what);
+      exit(1);
+   }
+   if (!rws->fence_wait(rws, f, IB_TIMEOUT_NS)) {
+      struct amdgpu_wddm_fence *wf = (struct amdgpu_wddm_fence *)f;
+      out("FAIL %s: fence %" PRIu64 " not reached in 2 s, observed %" PRIu64 " (GPU hang?)\nrsitest ib: FAIL\n",
+          what, wf->value, wf->ctx->sync_cpu ? *wf->ctx->sync_cpu : 0);
+      exit(1);
+   }
+   out("  %s: fence ok in %" PRId64 " us\n", what, (os_time_get_nano() - t0) / 1000);
+}
+
+static int
+test_ib(struct radeon_winsys *rws, unsigned count)
+{
+   struct amdgpu_wddm_winsys *ws = amdgpu_wddm_winsys(rws);
+   struct radeon_cmdbuf cs;
+   struct pipe_fence_handle *f = NULL;
+   unsigned fails = 0;
+
+   out("adapter %s, gfx_level %u, ib_pad_dw_mask %u\n", ws->info.marketing_name, ws->info.gfx_level,
+       ws->info.ip[AMD_IP_GFX].ib_pad_dw_mask);
+   struct radeon_winsys_ctx *ctx = rws->ctx_create(rws, 0);
+   if (!ctx || !rws->cs_create(&cs, ctx, AMD_IP_GFX, NULL, NULL)) {
+      out("FAIL context/cs creation\n");
+      return 1;
+   }
+   struct pb_buffer_lean *dst = rws->buffer_create(rws, 65536, 4096, RADEON_DOMAIN_GTT, 0);
+   uint32_t *map = dst ? rws->buffer_map(rws, dst, NULL, PIPE_MAP_READ | PIPE_MAP_WRITE) : NULL;
+   if (!map) {
+      out("FAIL destination BO\n");
+      return 1;
+   }
+   memset(map, 0, 65536);
+   uint64_t va = rws->buffer_get_virtual_address(dst);
+
+   /* 1. NOP only: the submit and fence path, nothing written */
+   radeon_emit(&cs, PKT3(PKT3_NOP, 0, 0));
+   radeon_emit(&cs, 0);
+   rws->cs_flush(&cs, 0, &f);
+   wait_or_die(rws, f, "nop IB");
+   rws->fence_reference(rws, &f, NULL);
+
+   /* 2. one WRITE_DATA of 16 dwords */
+   uint32_t pattern[16];
+   for (unsigned i = 0; i < 16; i++)
+      pattern[i] = 0xC0DE0000u | i;
+   rws->cs_add_buffer(&cs, dst, RADEON_USAGE_WRITE, RADEON_DOMAIN_GTT);
+   ac_emit_cp_write_data(&cs.current, V_371_MICRO_ENGINE, V_371_MEMORY, va, 16, pattern, false);
+   rws->cs_flush(&cs, 0, &f);
+   wait_or_die(rws, f, "write_data IB");
+   rws->fence_reference(rws, &f, NULL);
+   for (unsigned i = 0; i < 16; i++)
+      if (map[i] != pattern[i]) {
+         out("FAIL write_data: dw %u = 0x%08x, expected 0x%08x\n", i, map[i], pattern[i]);
+         fails++;
+         break;
+      }
+
+   /* 3. `count` submits, each writing its own index at its own dword */
+   if (count > 4096)
+      count = 4096;
+   for (unsigned i = 0; i < count; i++) {
+      uint32_t v = 0xA5000000u | i;
+      rws->cs_add_buffer(&cs, dst, RADEON_USAGE_WRITE, RADEON_DOMAIN_GTT);
+      ac_emit_cp_write_data(&cs.current, V_371_MICRO_ENGINE, V_371_MEMORY, va + 4096 + i * 4, 1, &v, false);
+      rws->fence_reference(rws, &f, NULL);
+      if (rws->cs_flush(&cs, 0, &f)) {
+         out("FAIL submit #%u\n", i);
+         fails++;
+         break;
+      }
+   }
+   wait_or_die(rws, f, "last of the submit series");
+   rws->fence_reference(rws, &f, NULL);
+   for (unsigned i = 0; i < count; i++)
+      if (map[1024 + i] != (0xA5000000u | i)) {
+         out("FAIL series: dw %u = 0x%08x\n", i, map[1024 + i]);
+         fails++;
+         break;
+      }
+   /* buffer_wait agrees with the fences */
+   if (!rws->buffer_wait(rws, dst, 0, RADEON_USAGE_READWRITE)) {
+      out("FAIL buffer_wait after the last fence\n");
+      fails++;
+   }
+
+   rws->cs_destroy(&cs);
+   rws->buffer_destroy(rws, dst);
+   rws->ctx_destroy(ctx);
+   out("%u submits, %u failures\n", count + 2, fails);
+   return fails ? 1 : 0;
+}
+
 int
 main(int argc, char **argv)
 {
-   if (argc < 2 || strcmp(argv[1], "bo")) {
-      fprintf(stderr, "usage: rsitest bo [count]\n");
+   bool ib = argc >= 2 && !strcmp(argv[1], "ib");
+   if (argc < 2 || (!ib && strcmp(argv[1], "bo"))) {
+      fprintf(stderr, "usage: rsitest bo|ib [count]\n");
       return 2;
    }
-   unsigned count = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 0) : 1000;
-   vlog = fopen("rsitest_bo.txt", "w");
+   unsigned count = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 0) : (ib ? 100 : 1000);
+   vlog = fopen(ib ? "rsitest_ib.txt" : "rsitest_bo.txt", "w");
+   const char *mode = ib ? "ib" : "bo";
 
    struct radeon_winsys *rws = amdgpu_wddm_winsys_create(NULL, NULL, NULL, 0);
    if (!rws) {
-      out("rsitest bo: FAIL (no winsys: adapter, caps blob, device or paging queue)\n");
+      out("rsitest %s: FAIL (no winsys: adapter, caps blob, device or paging queue)\n", mode);
       return 1;
    }
-   int r = test_bo(rws, count);
+   int r = ib ? test_ib(rws, count) : test_bo(rws, count);
    rws->destroy(rws);
-   out("rsitest bo: %s\n", r ? "FAIL" : "PASS");
+   out("rsitest %s: %s\n", mode, r ? "FAIL" : "PASS");
    if (vlog)
       fclose(vlog);
    return r;

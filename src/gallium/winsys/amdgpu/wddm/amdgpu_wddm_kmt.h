@@ -42,6 +42,7 @@
    X(SubmitCommand, const D3DKMT_SUBMITCOMMAND *)                    \
    X(CreateSynchronizationObject2, D3DKMT_CREATESYNCHRONIZATIONOBJECT2 *) \
    X(DestroySynchronizationObject, const D3DKMT_DESTROYSYNCHRONIZATIONOBJECT *) \
+   X(SignalSynchronizationObjectFromGpu2, const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 *) \
    X(WaitForSynchronizationObjectFromCpu, const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *) \
    X(QueryVideoMemoryInfo, D3DKMT_QUERYVIDEOMEMORYINFO *)
 

@@ -47,10 +47,53 @@ amdgpu_wddm_winsys(struct radeon_winsys *ws)
    return (struct amdgpu_wddm_winsys *)ws;
 }
 
+/* A pipe_fence_handle: one value on a context's monitored fence. The fence holds the context. */
+struct amdgpu_wddm_ctx;
+struct amdgpu_wddm_fence {
+   struct pipe_reference reference;
+   struct amdgpu_wddm_ctx *ctx;
+   uint64_t value;
+   bool submitted; /* false between cs_get_next_fence and the flush that signals it */
+};
+
+struct amdgpu_wddm_ctx {
+   struct pipe_reference reference;
+   struct amdgpu_wddm_winsys *ws;
+   D3DKMT_HANDLE context;
+   D3DKMT_HANDLE sync;           /* monitored fence, signalled after every submit */
+   volatile uint64_t *sync_cpu;  /* its CPU-visible value */
+   uint64_t last_value;          /* last value a submit will signal */
+   enum pipe_reset_status sw_status;
+};
+
+struct amdgpu_wddm_bo {
+   struct pb_buffer_lean base;
+   struct amdgpu_wddm_winsys *ws;
+   uint64_t va;
+   D3DKMT_HANDLE handle;
+   void *map;
+   enum radeon_bo_domain initial_domain;
+   enum radeon_bo_flag flags;
+   struct radeon_bo_metadata md;
+   struct amdgpu_wddm_fence *last_fence; /* last submit that used this BO */
+   uint32_t cs_id, cs_index;             /* lookup cache: index in the CS with that id */
+};
+
+static inline struct amdgpu_wddm_bo *
+amdgpu_wddm_bo(struct pb_buffer_lean *buf)
+{
+   return (struct amdgpu_wddm_bo *)buf;
+}
+
+/* Waits until the fence's value is reached; timeout in ns (0: poll, OS_TIMEOUT_INFINITE). */
+bool amdgpu_wddm_fence_wait(struct amdgpu_wddm_winsys *ws, struct amdgpu_wddm_fence *f, uint64_t timeout);
+void amdgpu_wddm_fence_ref(struct amdgpu_wddm_fence **dst, struct amdgpu_wddm_fence *src);
+
 struct bc250_alloc_blob;
 void amdgpu_wddm_fill_alloc_blob(struct bc250_alloc_blob *blob, uint64_t size, uint64_t alignment,
                                  enum radeon_bo_domain domain, enum radeon_bo_flag flags);
 uint32_t amdgpu_wddm_bo_handle(struct pb_buffer_lean *buf);
+void amdgpu_wddm_cs_flush_for_map(struct radeon_cmdbuf *rcs);
 void amdgpu_wddm_bo_init_functions(struct amdgpu_wddm_winsys *ws);
 void amdgpu_wddm_cs_init_functions(struct amdgpu_wddm_winsys *ws);
 void amdgpu_wddm_surface_init_functions(struct amdgpu_wddm_winsys *ws);
