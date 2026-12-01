@@ -46,3 +46,22 @@ if with_tests
     suite : ['d3d10'],
   )
 endif
+
+if with_radeonsi_wddm
+  # First radeonsi jobs without the D3D runtime (RADEONSI.md M4): rsiclear.exe
+  executable(
+    'rsiclear',
+    files('tests/rsi_clear.c'),
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_winsys],
+    link_with : _d3d10_target_libs,
+    dependencies : [_d3d10_target_deps, idep_mesautil],
+    build_by_default : false,
+  )
+  # The full D3D path on the AMD adapter (M4): rsid3d11.exe
+  executable(
+    'rsid3d11',
+    files('tests/rsi_d3d11_clear.c'),
+    link_args : ['d3d11.lib', 'dxgi.lib', 'dxguid.lib'],
+    build_by_default : false,
+  )
+endif

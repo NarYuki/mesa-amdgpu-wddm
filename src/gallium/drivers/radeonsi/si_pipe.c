@@ -295,15 +295,34 @@ static uint64_t si_parse_debug_flags(void)
    return debug_flags;
 }
 
+#include "util/driconf.h"
+static const driOptionDescription si_wddm_driconf[] = {
+#include "pipe-loader/driinfo_gallium.h"
+#include "driinfo_radeonsi.h"
+};
+
 struct pipe_screen *radeonsi_screen_create_wddm(const struct amdgpu_wddm_adapter *adapter,
-                                                const struct pipe_screen_config *config)
+                                                const struct pipe_screen_config *in_config)
 {
-   if (config && config->options)
-      driParseConfigFiles(config->options, config->options_info,
+   /* No pipe-loader on this path: the driconf caches it would build, kept for the process. */
+   static driOptionCache option_info, option_cache;
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+   struct pipe_screen_config config = in_config ? *in_config : (struct pipe_screen_config){0};
+
+   simple_mtx_lock(&lock);
+   if (!option_info.info) {
+      driParseOptionInfo(&option_info, si_wddm_driconf, ARRAY_SIZE(si_wddm_driconf));
+      driParseConfigFiles(&option_cache, &option_info,
                           &(driConfigFileParseParams) { .driverName = "radeonsi" });
+   }
+   simple_mtx_unlock(&lock);
+   if (!config.options) {
+      config.options = &option_cache;
+      config.options_info = &option_info;
+   }
 
    struct radeon_winsys *rw =
-      amdgpu_wddm_winsys_create(adapter, config, radeonsi_screen_create_impl, si_parse_debug_flags());
+      amdgpu_wddm_winsys_create(adapter, &config, radeonsi_screen_create_impl, si_parse_debug_flags());
    return rw ? rw->screen : NULL;
 }
 #else
