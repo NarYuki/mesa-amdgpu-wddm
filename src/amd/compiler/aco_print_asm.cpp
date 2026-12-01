@@ -117,7 +117,8 @@ to_clrx_device_name(amd_gfx_level gfx_level, radeon_family family)
    case GFX7:
       switch (family) {
       case CHIP_BONAIRE: return "bonaire";
-      case CHIP_KAVERI: return "gfx700";
+      case CHIP_KAVERI:
+      case CHIP_LIVERPOOL: return "gfx700";
       case CHIP_HAWAII: return "hawaii";
       default: return nullptr;
       }

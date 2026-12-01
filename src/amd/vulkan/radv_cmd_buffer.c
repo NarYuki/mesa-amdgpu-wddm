@@ -7181,7 +7181,8 @@ radv_flush_dynamic_descriptors(struct radv_cmd_buffer *cmd_buffer, VkShaderStage
       radv_flush_dynamic_descriptors_offsets(cmd_buffer, stages, bind_point);
 }
 
-ALWAYS_INLINE void
+/* Not ALWAYS_INLINE: radv_dgc.c calls it, and with clang a C99 'inline' definition emits no external symbol. */
+void
 radv_get_vbo_info(const struct radv_cmd_buffer *cmd_buffer, uint32_t idx, struct radv_vbo_info *vbo_info)
 {
    const struct radv_vertex_buffer_state *vertex_buffer = &cmd_buffer->state.vertex_buffer;

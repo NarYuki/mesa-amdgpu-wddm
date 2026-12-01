@@ -634,6 +634,7 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
       case CHIP_HAINAN:
       case CHIP_BONAIRE:
       case CHIP_KAVERI:
+      case CHIP_LIVERPOOL:
       case CHIP_ICELAND:
       case CHIP_CARRIZO:
       case CHIP_FIJI:
@@ -689,6 +690,13 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
          identify_chip2(SPOOKY, KAVERI);
          identify_chip2(KALINDI, KABINI);
          identify_chip2(GODAVARI, KABINI);
+         /* Liverpool (PS4) reports FAMILY_KV with external_rev = rev_id + 0x61 (ps4-linux
+          * cik.c), inside Kaveri's SPOOKY range, so only the PCI device ID tells them apart.
+          * Gladius (PS4 Pro, 0x9924) is a different configuration and is not handled here.
+          */
+         if (device_info->device_id == 0x9920 || device_info->device_id == 0x9922 ||
+             device_info->device_id == 0x9923)
+            info->family = CHIP_LIVERPOOL;
          break;
       case FAMILY_VI:
          identify_chip(ICELAND);
@@ -2299,6 +2307,7 @@ int ac_get_gs_table_depth(enum amd_gfx_level gfx_level, enum radeon_family famil
    case CHIP_VERDE:
    case CHIP_BONAIRE:
    case CHIP_HAWAII:
+   case CHIP_LIVERPOOL:
    case CHIP_TONGA:
    case CHIP_FIJI:
    case CHIP_POLARIS10:
@@ -2350,6 +2359,11 @@ void ac_fill_raster_config(struct radeon_info *info)
    case CHIP_POLARIS11:
    case CHIP_POLARIS12:
       raster_config = 0x16000012;
+      raster_config_1 = 0x00000000;
+      break;
+   /* 2 SEs / 4 RBs, ps4-linux gfx_v7_0.c gfx_v7_0_get_csb_buffer (CHIP_LIVERPOOL) */
+   case CHIP_LIVERPOOL:
+      raster_config = 0x2a00161a;
       raster_config_1 = 0x00000000;
       break;
    /* 2 SEs / 8 RBs */

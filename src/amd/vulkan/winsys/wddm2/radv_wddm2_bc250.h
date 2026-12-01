@@ -15,6 +15,12 @@
 #define BC250_HEAP_GTT  0x2u
 #define BC250_HEAP_VRAM 0x4u
 #define BC250_IP_GFX    0u
+#define BC250_IP_COMPUTE 1u /* AMDGPU_HW_IP_COMPUTE; contract: runs on WDDM node 2 only */
+
+/* WDDM node ordinals (contract ADR 0013): 0 = 3D/GFX, 1 = SDMA paging (never a UMD queue),
+ * 2 = one MEC compute queue when bit 2 of submittable_node_mask is set. */
+#define BC250_NODE_GFX     0u
+#define BC250_NODE_COMPUTE 2u
 
 #define BC250_A_EXACT_VA 0x1u
 

@@ -264,16 +264,24 @@ radv_wddm2_queue_init(struct radv_wddm2_winsys *ws, enum amd_ip_type hw_ip,
    UINT private_size = sizeof(create_context_data);
 
    if (ws->bc250) {
-      /* GFX1013 has no compute queue (fact M50). Node 1 is not a UMD queue. */
-      if (hw_ip != AMD_IP_GFX)
+      /* Node 1 (SDMA) is never a UMD queue. Compute exists only when the KMD sets bit 2 of
+       * submittable_node_mask (caps v3): GFX1013 has no usable compute queue (fact M50, and
+       * ac_fill_hw_ip_info drops it), while GFX7 Liverpool has MEC queues the KMD may expose
+       * on node 2. Anything else is not a queue here. */
+      if (hw_ip == AMD_IP_GFX) {
+         node = BC250_NODE_GFX;
+         bc250_ctx.ip_type = BC250_IP_GFX;
+      } else if (hw_ip == AMD_IP_COMPUTE && (ws->submittable_node_mask & (1u << BC250_NODE_COMPUTE))) {
+         node = BC250_NODE_COMPUTE;
+         bc250_ctx.ip_type = BC250_IP_COMPUTE;
+      } else {
          return VK_SUCCESS;
-      node = 0;
+      }
       bc250_ctx.magic = BC250_CONTEXT_MAGIC;
       bc250_ctx.version = 2;
       bc250_ctx.size = sizeof(bc250_ctx);
       _Static_assert(sizeof(bc250_ctx) == 80, "BC2C version 2 is 80 bytes");
-      bc250_ctx.ip_type = BC250_IP_GFX;
-      bc250_ctx.node_ordinal = 0;
+      bc250_ctx.node_ordinal = node;
       private_data = &bc250_ctx;
       private_size = sizeof(bc250_ctx);
    } else if (hw_ip == AMD_IP_GFX) {
@@ -904,11 +912,12 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
    blob.magic = BC250_SUBMIT_MAGIC;
    blob.version = 1;
    blob.num_ibs = 1;
-   blob.ip_type = BC250_IP_GFX;
+   /* Must equal the context's ip_type (contract BC2S). */
+   blob.ip_type = queue->hw_ip == AMD_IP_COMPUTE ? BC250_IP_COMPUTE : BC250_IP_GFX;
    blob.size = 40 + sizeof(struct bc250_ib_blob);
    blob.ib[0].va_start = va;
    blob.ib[0].ib_bytes = bytes;
-   blob.ib[0].ip_type = BC250_IP_GFX;
+   blob.ib[0].ip_type = blob.ip_type;
 
    memset(&cmd, 0, sizeof(cmd));
    cmd.Commands = va;

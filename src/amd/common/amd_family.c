@@ -20,6 +20,7 @@ const char *ac_get_family_name(enum radeon_family family)
    CASE(BONAIRE);
    CASE(KABINI);
    CASE(KAVERI);
+   CASE(LIVERPOOL);
    CASE(HAWAII);
    CASE(TONGA);
    CASE(ICELAND);
@@ -88,6 +89,8 @@ uint32_t ac_get_pci_device_id(enum radeon_family family)
       return 0x6640;
    case CHIP_KAVERI:
       return 0x1304;
+   case CHIP_LIVERPOOL:
+      return 0x9923;
    case CHIP_KABINI:
       return 0x9830;
    case CHIP_HAWAII:
@@ -189,6 +192,7 @@ const char *ac_get_llvm_processor_name(enum radeon_family family)
    case CHIP_KABINI:
       return "kabini";
    case CHIP_KAVERI:
+   case CHIP_LIVERPOOL:
       return "kaveri";
    case CHIP_HAWAII:
       return "hawaii";

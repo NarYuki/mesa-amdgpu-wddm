@@ -237,6 +237,8 @@ radv_deps = []
 if with_vulkan_dx
   libradv_files += files(
     'winsys/wddm2/radv_wddm2_bo.c',
+    'winsys/wddm2/radv_wddm2_caps.c',
+    'winsys/wddm2/radv_wddm2_caps.h',
     'winsys/wddm2/radv_wddm2_bo.h',
     'winsys/wddm2/radv_wddm2_cs.c',
     'winsys/wddm2/radv_wddm2_cs.h',

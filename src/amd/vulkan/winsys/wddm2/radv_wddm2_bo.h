@@ -29,16 +29,30 @@
 #define RADV_WDDM2_BO_H
 
 #include "radv_wddm2_winsys.h"
+#include "radv_wddm2_caps.h"
 
+/* GPU VA layout. The 32-bit heap and the start of the general heap are common to every chip:
+ * 4..8 GiB is the 32-bit heap (address32_hi = 1), the general heap starts at 8 GiB. The top end
+ * depends on the GPUVM width and lives in radv_wddm2_winsys::va (radv_wddm2_va_layout_init):
+ *
+ *   GFX9+ (48-bit VM, BC-250):
+ *     general [8 GiB, 32 TiB), replay [32 TiB, 32 TiB + 4 GiB), PRT alias bit 46.
+ *     Both sparse views must stay below the GFX10 canonical-address hole (bit 47).
+ *     Ordinary, imported and capture/replay allocations all keep control bit 46 clear.
+ *     Linux reference: amdgpu_kms.c AMDGPU_INFO_DEV_INFO VA limits; E33 high-VA controls.
+ *   GFX6-8 (40-bit VM, Liverpool/CIK: VM_CONTEXTn_PAGE_TABLE_END_ADDR covers 1 TiB, or less
+ *     when the KMD reports a smaller device.virtual_address_max):
+ *     general [8 GiB, top - 4 GiB), replay [top - 4 GiB, top), no PRT alias: sparse is off
+ *     on GFX7-8 in Mesa (ac_gpu_info.c, "GPU hangs in the VK CTS"), so the null-PRT SMEM
+ *     workaround is not needed and address_prt_wa_control_bit stays 0.
+ */
 #define RADV_WDDM2_HEAP_START          0x0000000200000000ull
 #define RADV_WDDM2_32BIT_HEAP_START    0x0000000100000000ull
-/* Both sparse views must stay below the GFX10 canonical-address hole (bit 47).
- * Ordinary, imported and capture/replay allocations all keep control bit 46 clear.
- * Linux reference: amdgpu_kms.c AMDGPU_INFO_DEV_INFO VA limits; E33 high-VA controls.
- */
-#define RADV_WDDM2_PRT_CONTROL_BIT    46
-#define RADV_WDDM2_PRT_CONTROL_MASK   (1ull << RADV_WDDM2_PRT_CONTROL_BIT)
-#define RADV_WDDM2_REPLAY_HEAP_START   (1ull << 45)
+#define RADV_WDDM2_REPLAY_HEAP_SIZE    (4ull << 32)
+#define RADV_WDDM2_GFX9_PRT_CONTROL_BIT RADV_WDDM2_CAPS_GFX9_PRT_CONTROL_BIT
+#define RADV_WDDM2_GFX9_REPLAY_HEAP_START (1ull << 45)
+#define RADV_WDDM2_GFX6_VA_BITS        40
+_Static_assert(RADV_WDDM2_32BIT_HEAP_START >> 32 == RADV_WDDM2_CAPS_ADDRESS32_HI, "address32_hi");
 
 struct radv_wddm2_bo {
    struct radeon_winsys_bo base;

@@ -34,6 +34,8 @@
 #include "vk_util.h"
 #ifndef _WIN32
 #include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
+#else
+#include "winsys/wddm2/radv_wddm2_winsys_public.h"
 #endif
 #include "util/mesa-blake3.h"
 #include "util/u_atomic.h"
@@ -1347,7 +1349,10 @@ radv_create_winsys(struct radv_device *device)
 #ifdef _WIN32
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
-   return radv_wddm2_winsys_create(&pdev->wddm2_adapter, instance->debug_flags, &device->ws);
+   /* Same host binding as the physical device's winsys (radv_physical_device.c). Without the
+    * prototype, MSVC accepted the three-argument call and passed &device->ws as the host. */
+   return radv_wddm2_winsys_create(&pdev->wddm2_adapter, instance->debug_flags,
+                                   instance->bc250_host.dispatch ? &instance->bc250_host : NULL, &device->ws);
 #else
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const struct radv_instance *instance = radv_physical_device_instance(pdev);

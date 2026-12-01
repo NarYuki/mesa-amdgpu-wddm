@@ -56,6 +56,15 @@ struct radv_wddm2_winsys {
    bool dump_ibs;
    bool bc250_trace_submits; /* optional hot-path diagnostic output */
    bool bc250; /* caps blob was ours; allocate/context/submit use the BC2* contract */
+   uint32_t submittable_node_mask; /* caps v3: WDDM nodes a UMD may submit to (bit 0 = GFX) */
+
+   /* Per-chip GPU VA layout, see radv_wddm2_bo.h. */
+   struct {
+      uint64_t replay_start; /* end of the general heap */
+      uint64_t replay_end;
+      uint64_t prt_mask;     /* sparse alias bit, 0 when there is no alias view */
+      uint64_t limit;        /* first address no BO may reach (exclusive end of usable VA) */
+   } va;
 
    uint32_t adapter_h;
    LUID adapter_luid;
