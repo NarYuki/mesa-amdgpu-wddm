@@ -84,6 +84,13 @@ SetViewports(D3D10DDI_HDEVICE hDevice,                                        //
       memset(states + NumViewports, 0,
              sizeof(struct pipe_viewport_state) * ClearViewports);
    }
+   {
+      static unsigned n;
+      if (D3D10UmdTraceActive() && NumViewports && n++ < 60)
+         DebugPrintf("diag: viewport %u+%u: scale %g %g %g translate %g %g %g\n", NumViewports, ClearViewports,
+                     states[0].scale[0], states[0].scale[1], states[0].scale[2], states[0].translate[0],
+                     states[0].translate[1], states[0].translate[2]);
+   }
    pipe->set_viewport_states(pipe, 0, NumViewports + ClearViewports,
                              states);
 }
@@ -129,6 +136,15 @@ SetScissorRects(D3D10DDI_HDEVICE hDevice,                            // IN
    }
    pipe->set_scissor_states(pipe, 0, NumScissorRects + ClearScissorRects,
                             states);
+   {
+      static unsigned n;
+      if (D3D10UmdTraceActive() && n++ < 300)
+         DebugPrintf("diag: scissor %u+%u: %ld,%ld - %ld,%ld -> %u,%u - %u,%u\n", NumScissorRects, ClearScissorRects,
+                     NumScissorRects ? (long)pRects[0].left : 0, NumScissorRects ? (long)pRects[0].top : 0,
+                     NumScissorRects ? (long)pRects[0].right : 0, NumScissorRects ? (long)pRects[0].bottom : 0,
+                     NumScissorRects ? states[0].minx : 0, NumScissorRects ? states[0].miny : 0,
+                     NumScissorRects ? states[0].maxx : 0, NumScissorRects ? states[0].maxy : 0);
+   }
 }
 
 
@@ -216,6 +232,10 @@ CreateRasterizerState(
    state.fill_front = translate_fill_mode(pRasterizerDesc->FillMode);
    state.fill_back = state.fill_front;
    state.scissor = (pRasterizerDesc->ScissorEnable ? 1 : 0);
+   if (D3D10UmdTraceActive())
+      DebugPrintf("diag: rasterizer: scissor %u cull %u front ccw %u depth clip %u ms %u\n", pRasterizerDesc->ScissorEnable,
+                  pRasterizerDesc->CullMode, pRasterizerDesc->FrontCounterClockwise, pRasterizerDesc->DepthClipEnable,
+                  pRasterizerDesc->MultisampleEnable);
    state.line_smooth = (pRasterizerDesc->AntialiasedLineEnable ? 1 : 0);
    state.offset_units = (float)pRasterizerDesc->DepthBias;
    state.offset_scale = pRasterizerDesc->SlopeScaledDepthBias;
@@ -236,6 +256,12 @@ CreateRasterizerState(
    state.line_rectangular = 0;
 
    pRasterizerState->handle = pipe->create_rasterizer_state(pipe, &state);
+   if (D3D10UmdTraceActive())
+      DebugPrintf("diag: rasterizer %p: cull_face %u front_ccw %u scissor %u depth_clip %u/%u ms %u fill %u/%u flatshade_first %u "
+                  "half_pixel %u bottom_edge %u clip_halfz %u sprite %u\n", pRasterizerState->handle, state.cull_face,
+                  state.front_ccw, state.scissor, state.depth_clip_near, state.depth_clip_far, state.multisample,
+                  state.fill_front, state.fill_back, state.flatshade_first, state.half_pixel_center, state.bottom_edge_rule,
+                  state.clip_halfz, state.point_quad_rasterization);
 }
 
 
@@ -284,4 +310,9 @@ SetRasterizerState(D3D10DDI_HDEVICE hDevice,                   // IN
    void *state = CastPipeRasterizerState(hRasterizerState);
 
    pipe->bind_rasterizer_state(pipe, state);
+   {
+      static unsigned n;
+      if (D3D10UmdTraceActive() && n++ < 200)
+         DebugPrintf("diag: set rasterizer %p\n", state);
+   }
 }

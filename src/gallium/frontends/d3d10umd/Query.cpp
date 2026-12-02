@@ -352,6 +352,8 @@ SetPredication(D3D10DDI_HDEVICE hDevice,  // IN
              PIPE_RENDER_COND_NO_WAIT : PIPE_RENDER_COND_WAIT;
 
    pipe->render_condition(pipe, state, PredicateValue, wait);
+   if (D3D10UmdTraceActive())
+      DebugPrintf("diag: predication query %p value %u\n", (void *)state, PredicateValue);
 
    pDevice->pPredicate = pQuery;
    pDevice->PredicateValue = PredicateValue;

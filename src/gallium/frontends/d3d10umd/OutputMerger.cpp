@@ -619,6 +619,12 @@ CreateBlendState(D3D10DDI_HDEVICE hDevice,                     // IN
    state.alpha_to_coverage = pBlendDesc->AlphaToCoverageEnable;
 
    pBlendState->handle = pipe->create_blend_state(pipe, &state);
+   if (D3D10UmdTraceActive())
+      DebugPrintf("diag: blend %p: enable %u mask %x rgb %u(%u,%u) alpha %u(%u,%u) d3d src %u dst %u srca %u dsta %u a2c %u\n",
+                  pBlendState->handle, state.rt[0].blend_enable, state.rt[0].colormask, state.rt[0].rgb_func,
+                  state.rt[0].rgb_src_factor, state.rt[0].rgb_dst_factor, state.rt[0].alpha_func,
+                  state.rt[0].alpha_src_factor, state.rt[0].alpha_dst_factor, pBlendDesc->SrcBlend, pBlendDesc->DestBlend,
+                  pBlendDesc->SrcBlendAlpha, pBlendDesc->DestBlendAlpha, state.alpha_to_coverage);
 }
 
 
@@ -738,6 +744,12 @@ SetBlendState(D3D10DDI_HDEVICE hDevice,      // IN
    pipe->set_blend_color(pipe, &color);
 
    pipe->set_sample_mask(pipe, SampleMask);
+   {
+      static unsigned n;
+      if (D3D10UmdTraceActive() && n++ < 200)
+         DebugPrintf("diag: set blend %p factor %.3f %.3f %.3f %.3f mask %x\n", state, pBlendFactor[0], pBlendFactor[1],
+                     pBlendFactor[2], pBlendFactor[3], SampleMask);
+   }
 }
 
 
@@ -962,6 +974,10 @@ CreateDepthStencilState(
 
    pDepthStencilState->handle =
       pipe->create_depth_stencil_alpha_state(pipe, &state);
+   if (D3D10UmdTraceActive())
+      DebugPrintf("diag: dsa %p: depth %u write %u func %u, stencil %u/%u func %u/%u, alpha %u\n", pDepthStencilState->handle,
+                  state.depth_enabled, state.depth_writemask, state.depth_func, state.stencil[0].enabled,
+                  state.stencil[1].enabled, state.stencil[0].func, state.stencil[1].func, state.alpha_enabled);
 }
 
 
@@ -1013,5 +1029,10 @@ SetDepthStencilState(D3D10DDI_HDEVICE hDevice,           // IN
    psr.ref_value[1] = StencilRef;
 
    pipe->bind_depth_stencil_alpha_state(pipe, state);
+   {
+      static unsigned n;
+      if (D3D10UmdTraceActive() && n++ < 200)
+         DebugPrintf("diag: set dsa %p ref %u\n", state, StencilRef);
+   }
    pipe->set_stencil_ref(pipe, psr);
 }

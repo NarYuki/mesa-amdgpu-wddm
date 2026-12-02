@@ -798,7 +798,18 @@ void si_copy_buffer(struct si_context *sctx, struct pipe_resource *dst, struct p
    if (!size)
       return;
 
-   if (si_compute_clear_copy_buffer(sctx, dst, dst_offset, src, src_offset, size, NULL, 0, 0,
+   /* GFX7 (PS4 Liverpool on WDDM): the compute copy puts dword-aligned ranges 4 bytes off and drops their tail
+    * (d3d11buf.exe "copied range" cases, 2026-12-02; Direct2D moves its glyph coverage with such copies, so XAML
+    * text stayed empty). CP DMA copies the same ranges correctly, so it takes every buffer copy there.
+    * PS4_COPY_BUFFER=compute or =cpdma overrides, for the day the compute shader is looked into. */
+   static int force_cp_dma = -1;
+   if (force_cp_dma < 0) {
+      const char *e = getenv("PS4_COPY_BUFFER");
+      force_cp_dma = e ? !strcmp(e, "cpdma") : sctx->gfx_level == GFX7;
+   }
+
+   if (!force_cp_dma &&
+       si_compute_clear_copy_buffer(sctx, dst, dst_offset, src, src_offset, size, NULL, 0, 0,
                                     false, true))
       return;
 

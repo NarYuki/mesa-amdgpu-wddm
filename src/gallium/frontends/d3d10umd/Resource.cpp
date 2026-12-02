@@ -592,6 +592,9 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
    subResourceBox(resource, SubResource, &level, &box);
 
    assert(!pResource->transfers[SubResource]);
+   if (D3D10UmdTraceActive())
+      DebugPrintf("diag: map %p (%s %ux%u %s bind %x) ddimap %u\n", (void *)resource, pResource->buffer ? "buffer" : "texture",
+                  resource->width0, resource->height0, util_format_short_name(resource->format), resource->bind, (unsigned)DDIMap);
 
    void *map;
    if (pResource->buffer) {
@@ -834,6 +837,13 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
    unsigned src_level = SrcSubResource % (src_resource->last_level + 1);
    unsigned src_layer = SrcSubResource / (src_resource->last_level + 1);
 
+   if (D3D10UmdTraceActive())
+      DebugPrintf("diag: copy region %p (%s %ux%u %s) <- %p (%s %ux%u %s) dst %u,%u box %d,%d-%d,%d\n", (void *)dst_resource,
+                  dst_resource->target == PIPE_BUFFER ? "buffer" : "texture", dst_resource->width0, dst_resource->height0,
+                  util_format_short_name(dst_resource->format), (void *)src_resource,
+                  src_resource->target == PIPE_BUFFER ? "buffer" : "texture", src_resource->width0, src_resource->height0,
+                  util_format_short_name(src_resource->format), DstX, DstY, pSrcBox ? (int)pSrcBox->left : -1,
+                  pSrcBox ? (int)pSrcBox->top : -1, pSrcBox ? (int)pSrcBox->right : -1, pSrcBox ? (int)pSrcBox->bottom : -1);
    struct pipe_box src_box;
    if (pSrcBox) {
       src_box.x = pSrcBox->left;
@@ -977,6 +987,16 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
          memcpy((uint8_t *)pDstResource->cbShadow + x, pSysMemUP, w);
    }
 
+   {
+      static unsigned n;
+      if (D3D10UmdTraceActive() && dst_resource && dst_resource->target != PIPE_BUFFER && n++ < 80)
+         DebugPrintf("diag: UpdateSubResourceUP %s %ux%u box %d,%d-%d,%d pitch %u\n", util_format_short_name(dst_resource->format),
+                     dst_resource->width0, dst_resource->height0, pDstBox ? (int)pDstBox->left : -1, pDstBox ? (int)pDstBox->top : -1,
+                     pDstBox ? (int)pDstBox->right : -1, pDstBox ? (int)pDstBox->bottom : -1, RowPitch);
+   }
+   if (D3D10UmdTraceActive() && dst_resource && dst_resource->target == PIPE_BUFFER)
+      DebugPrintf("diag: update buffer %p (%u bytes bind %x) box %d-%d\n", (void *)dst_resource, dst_resource->width0,
+                  dst_resource->bind, pDstBox ? (int)pDstBox->left : -1, pDstBox ? (int)pDstBox->right : -1);
    unsigned level;
    struct pipe_box box;
 

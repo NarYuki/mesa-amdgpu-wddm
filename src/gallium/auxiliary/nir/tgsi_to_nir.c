@@ -78,7 +78,8 @@ struct ttn_compile {
    /* D3D10-style SAMPLE* opcodes: separate texture (SVIEW) and sampler-state (SAMPLER) units. */
    nir_variable *textures[PIPE_MAX_SHADER_SAMPLER_VIEWS];
    nir_variable *bare_samplers[PIPE_MAX_SAMPLERS];
-   unsigned sview_targets[PIPE_MAX_SHADER_SAMPLER_VIEWS]; /* TGSI_TEXTURE_* from the SVIEW declarations */
+   unsigned sview_targets[PIPE_MAX_SHADER_SAMPLER_VIEWS]; /* TGSI_TEXTURE_* + 1 from the SVIEW declarations; 0 = not
+                                                           * declared (TGSI_TEXTURE_BUFFER is 0) */
    nir_variable *images[PIPE_MAX_SHADER_IMAGES];
    nir_variable *ssbo[PIPE_MAX_SHADER_BUFFERS];
    uint32_t ubo_sizes[PIPE_MAX_CONSTANT_BUFFERS];
@@ -269,7 +270,7 @@ ttn_emit_declaration(struct ttn_compile *c)
       for (i = 0; i < array_size; i++) {
          c->samp_types[decl->Range.First + i] = type;
          if (decl->Range.First + i < PIPE_MAX_SHADER_SAMPLER_VIEWS)
-            c->sview_targets[decl->Range.First + i] = sview->Resource;
+            c->sview_targets[decl->Range.First + i] = sview->Resource + 1;
       }
    } else {
       bool is_array = (array_size > 1);
@@ -1408,11 +1409,12 @@ ttn_sample(struct ttn_compile *c, nir_def **src)
    assert(inst->Src[1].Register.File == TGSI_FILE_SAMPLER_VIEW);
    const unsigned sview = inst->Src[1].Register.Index;
    const unsigned samp = has_sampler ? inst->Src[2].Register.Index : 0;
-   const unsigned target = sview < PIPE_MAX_SHADER_SAMPLER_VIEWS ? c->sview_targets[sview] : TGSI_TEXTURE_2D;
+   const unsigned target = sview < PIPE_MAX_SHADER_SAMPLER_VIEWS && c->sview_targets[sview] ? c->sview_targets[sview] - 1
+                                                                                    : TGSI_TEXTURE_2D;
 
    enum glsl_sampler_dim dim;
    bool decl_shadow, is_array;
-   get_texture_info(target ? target : TGSI_TEXTURE_2D, &dim, &decl_shadow, &is_array);
+   get_texture_info(target, &dim, &decl_shadow, &is_array);
    if (dim == GLSL_SAMPLER_DIM_BUF || dim == GLSL_SAMPLER_DIM_MS)
       has_sampler = false;
    if (op == nir_texop_txf && dim == GLSL_SAMPLER_DIM_MS)
@@ -1514,10 +1516,11 @@ ttn_sviewinfo(struct ttn_compile *c, nir_def **src)
    nir_builder *b = &c->build;
    struct tgsi_full_instruction *inst = &c->token->FullInstruction;
    const unsigned sview = inst->Src[1].Register.Index;
-   const unsigned target = sview < PIPE_MAX_SHADER_SAMPLER_VIEWS ? c->sview_targets[sview] : TGSI_TEXTURE_2D;
+   const unsigned target = sview < PIPE_MAX_SHADER_SAMPLER_VIEWS && c->sview_targets[sview] ? c->sview_targets[sview] - 1
+                                                                                    : TGSI_TEXTURE_2D;
    enum glsl_sampler_dim dim;
    bool shadow, is_array;
-   get_texture_info(target ? target : TGSI_TEXTURE_2D, &dim, &shadow, &is_array);
+   get_texture_info(target, &dim, &shadow, &is_array);
    nir_alu_type type = sview < c->num_samp_types ? c->samp_types[sview] : nir_type_float32;
    nir_variable *tvar = get_texture_var(c, sview, dim, is_array, base_type_for_alu_type(type), false);
    const bool has_lod = dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_MS;

@@ -172,7 +172,12 @@ UpdateConstantBuffer0(Device *pDevice)
    for (unsigned st = 0; st < MESA_SHADER_STAGES; st++) {
       Resource *r = pDevice->cb0[st];
       const UINT64 version = r ? r->writeVersion : 0;
-      if (pDevice->cb0Version[st] == version)
+      /* A buffer with a CPU shadow is relayed before every draw: skipping it while the version stood still left
+       * the driver with another draw's constants (Direct2D rewrites one 48-byte transform per target size, and its
+       * text batches were drawn with the other target's transform and scissored away; the same draw repeated after
+       * a forced relay wrote its pixels, 2026-12-02). What replaces the driver's copy in between is not found yet;
+       * the copy is a memcpy of the buffer's size. The GPU-copy path keeps the version test. */
+      if (pDevice->cb0Version[st] == version && !(r && r->cbShadow))
          continue; /* SetConstantBuffers sets ~0 to force a relay */
       struct pipe_resource *src = r ? r->resource : NULL;
       struct pipe_constant_buffer cb;

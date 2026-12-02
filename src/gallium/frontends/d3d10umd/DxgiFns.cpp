@@ -89,8 +89,33 @@ PresentByGdi(struct Device *device, struct pipe_resource *res, void *dxgi_contex
    const unsigned w = res->width0, h = res->height0;
    struct pipe_box box;
    u_box_2d(0, 0, w, h, &box);
+   /* Read through a staging texture in system memory: a GPU copy, then a cached read. The back buffer of a
+    * hardware screen is in VRAM, and a CPU read of VRAM is very slow on the PS4 (about 3 MB/s). */
+   static struct pipe_resource *staging;
+   struct pipe_resource *from = res;
+   if (!pipe->screen->flush_frontbuffer) {
+      if (staging && (staging->width0 != w || staging->height0 != h || staging->format != f ||
+                      staging->screen != pipe->screen))
+         pipe_resource_reference(&staging, NULL);
+      if (!staging) {
+         struct pipe_resource t;
+         memset(&t, 0, sizeof t);
+         t.target = PIPE_TEXTURE_2D;
+         t.format = f;
+         t.width0 = w;
+         t.height0 = h;
+         t.depth0 = 1;
+         t.array_size = 1;
+         t.usage = PIPE_USAGE_STAGING;
+         staging = pipe->screen->resource_create(pipe->screen, &t);
+      }
+      if (staging) {
+         pipe->resource_copy_region(pipe, staging, 0, 0, 0, 0, res, 0, &box);
+         from = staging;
+      }
+   }
    struct pipe_transfer *xfer = NULL;
-   const uint8_t *map = (const uint8_t *)pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &xfer);
+   const uint8_t *map = (const uint8_t *)pipe->texture_map(pipe, from, 0, PIPE_MAP_READ, &box, &xfer);
    if (!map)
       return E_OUTOFMEMORY;
 
@@ -146,7 +171,13 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    struct pipe_screen *screen = device->pipe->screen;
 
 #ifdef D3D10UMD_HW_SCREEN
-   if (!screen->flush_frontbuffer && pSrcResource && pSrcResource->resource && WddmSurfacesEnabled(device)) {
+   /* A present that names a window (a classic HWND swap chain): dxgkrnl refuses it on this adapter while DWM owns
+    * the source (STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE on every frame, seen in the DxgKrnl ETW Present events,
+    * 2026-12-02) and pfnPresentCb still returns S_OK, so the window stayed empty. Those go to the window by GDI
+    * until redirected presents work; composition and flip-model presents (no window) take the runtime path. */
+   const D3DKMT_PRESENT *kmt_present = (const D3DKMT_PRESENT *)pPresentData->pDXGIContext;
+   const bool to_window = kmt_present && kmt_present->hWindow != NULL;
+   if (!screen->flush_frontbuffer && pSrcResource && pSrcResource->resource && WddmSurfacesEnabled(device) && !to_window) {
       HRESULT hr = WddmPresent(device, pSrcResource, CastResource(pPresentData->hDstResource),
                                pPresentData->pDXGIContext, pPresentData->Flags.Value);
       if (SUCCEEDED(hr) || hr == DXGI_ERROR_DEVICE_HUNG)
