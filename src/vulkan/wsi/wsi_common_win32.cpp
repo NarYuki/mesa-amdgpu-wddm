@@ -1149,7 +1149,12 @@ wsi_win32_bridge(void)
       return NULL;
    /* The driver DLL next to this one (the driver store holds both; the D3D runtime loads the same file from
     * there, so the process has one copy of it), else one that is already in the process. */
-   HMODULE umd = GetModuleHandleA("bc250d3d_radeonsi.dll");
+#ifdef _WIN64
+#define PS4_UMD_DLL "bc250d3d_radeonsi.dll"
+#else
+#define PS4_UMD_DLL "bc250d3d_radeonsi32.dll" /* the UMD of 32-bit processes (UserModeDriverNameWow) */
+#endif
+   HMODULE umd = GetModuleHandleA(PS4_UMD_DLL);
    if (!umd) {
       char path[MAX_PATH + 32];
       HMODULE self = NULL;
@@ -1158,7 +1163,7 @@ wsi_win32_bridge(void)
           GetModuleFileNameA(self, path, MAX_PATH)) {
          char *slash = strrchr(path, '\\');
          if (slash) {
-            strcpy(slash + 1, "bc250d3d_radeonsi.dll");
+            strcpy(slash + 1, PS4_UMD_DLL);
             umd = LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
          }
       }

@@ -136,7 +136,7 @@ ${e[1]}
 </%def>
 
 % for e in entrypoints:
-static NTSTATUS
+static NTSTATUS APIENTRY
 ${e[0]}_not_supported(${arg(e)})
 {
   fprintf(stderr, "D3DKMT${e[0]} is not supported\\n");
