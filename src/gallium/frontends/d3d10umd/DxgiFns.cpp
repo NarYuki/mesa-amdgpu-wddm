@@ -294,6 +294,102 @@ _QueryResourceResidency( DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *QueryResourceResid
  * ----------------------------------------------------------------------
  */
 
+#ifdef D3D10UMD_HW_SCREEN
+/*
+ * Hardware screens rotate identities, not pixels: each resource takes the storage (pipe resource
+ * and runtime allocation) of the next one, and every view, the bound framebuffer and the bound
+ * sampler views follow. Copying pixels (the software path below) rewrote the surface that had
+ * just been presented, while dxgkrnl, which rotates its own allocation handles the same way,
+ * expected that allocation untouched: DWM on radeonsi showed a black screen (PS4).
+ * (c) 2026 the ps4-uefi authors, MIT. Same contract as the CPU UMD's rotation (MSDN
+ * DXGI_DDI_BASE_FUNCTIONS: "rotate the identities ... the driver handles stay in place").
+ */
+static HRESULT
+RotateIdentitiesHw(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *args)
+{
+   Device *device = CastDevice(args->hDevice);
+   struct pipe_context *pipe = device->pipe;
+   const UINT n = args->Resources;
+   Resource *before = (Resource *)calloc(n, sizeof(Resource));
+   if (!before)
+      return E_OUTOFMEMORY;
+   for (UINT i = 0; i < n; ++i) {
+      Resource *r = CastResource(args->pResources[i]);
+      if (!r || !r->resource || r->resource->target != PIPE_TEXTURE_2D || r->resource->last_level) {
+         free(before);
+         return E_NOTIMPL;
+      }
+      before[i] = *r;
+   }
+   auto rotated = [&](struct pipe_resource *res) -> struct pipe_resource * {
+      for (UINT i = 0; i < n; ++i)
+         if (res == before[i].resource)
+            return before[(i + 1) % n].resource;
+      return res;
+   };
+
+   /* New sampler views first, so that a failure leaves everything as it was. */
+   struct Change { ShaderResourceView *view; struct pipe_sampler_view *next; };
+   UINT nchanges = 0, cap = 0;
+   for (ShaderResourceView *v = device->shaderResourceViews; v; v = v->next)
+      cap++;
+   Change *changes = (Change *)calloc(cap ? cap : 1, sizeof(Change));
+   if (!changes) {
+      free(before);
+      return E_OUTOFMEMORY;
+   }
+   for (ShaderResourceView *v = device->shaderResourceViews; v; v = v->next) {
+      if (!v->handle || rotated(v->handle->texture) == v->handle->texture)
+         continue;
+      struct pipe_sampler_view *next = pipe->create_sampler_view(pipe, rotated(v->handle->texture), v->handle);
+      if (!next) {
+         for (UINT i = 0; i < nchanges; ++i)
+            pipe->sampler_view_release(pipe, changes[i].next);
+         free(changes);
+         free(before);
+         return E_OUTOFMEMORY;
+      }
+      changes[nchanges].view = v;
+      changes[nchanges++].next = next;
+   }
+
+   for (UINT i = 0; i < n; ++i) {
+      Resource *r = CastResource(args->pResources[i]);
+      const Resource &nx = before[(i + 1) % n];
+      /* Storage moves; the runtime handle (hRTResource) and the per-handle CPU state stay. */
+      r->resource = nx.resource;
+      r->wddmAllocation = nx.wddmAllocation;
+      r->wddmVa = nx.wddmVa;
+      r->wddmBytes = nx.wddmBytes;
+      r->wddmPitch = nx.wddmPitch;
+      r->wddmOwned = nx.wddmOwned;
+      r->wddmSurface = nx.wddmSurface;
+   }
+   for (RenderTargetView *v = device->renderTargetViews; v; v = v->next)
+      pipe_resource_reference(&v->surface.texture, rotated(v->surface.texture));
+   for (UINT i = 0; i < device->fb.nr_cbufs; ++i)
+      pipe_resource_reference(&device->fb.cbufs[i].texture, rotated(device->fb.cbufs[i].texture));
+   pipe->set_framebuffer_state(pipe, &device->fb);
+
+   for (UINT c = 0; c < nchanges; ++c) {
+      struct pipe_sampler_view *old = changes[c].view->handle;
+      for (UINT sh = 0; sh < MESA_SHADER_STAGES; ++sh)
+         for (UINT i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; ++i)
+            if (device->sampler_views[sh][i] == old)
+               device->sampler_views[sh][i] = changes[c].next;
+      changes[c].view->handle = changes[c].next;
+      pipe->sampler_view_release(pipe, old);
+   }
+   if (nchanges)
+      for (mesa_shader_stage sh = MESA_SHADER_VERTEX; sh <= MESA_SHADER_FRAGMENT; sh = (mesa_shader_stage)(sh + 1))
+         if (sh == MESA_SHADER_VERTEX || sh == MESA_SHADER_GEOMETRY || sh == MESA_SHADER_FRAGMENT)
+            pipe->set_sampler_views(pipe, sh, 0, DeviceSamplerViewSlots(pipe, sh), 0, device->sampler_views[sh]);
+   free(changes);
+   free(before);
+   return S_OK;
+}
+#endif
+
 HRESULT APIENTRY
 _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResourceIdentities )
 {
@@ -302,6 +398,11 @@ _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResour
    if (RotateResourceIdentities->Resources <= 1) {
       return S_OK;
    }
+
+#ifdef D3D10UMD_HW_SCREEN
+   if (!CastPipeDevice(RotateResourceIdentities->hDevice)->screen->flush_frontbuffer)
+      return RotateIdentitiesHw(RotateResourceIdentities);
+#endif
 
    struct pipe_context *pipe = CastPipeDevice(RotateResourceIdentities->hDevice);
    struct pipe_screen *screen = pipe->screen;

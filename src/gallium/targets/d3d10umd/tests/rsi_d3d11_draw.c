@@ -16,6 +16,11 @@
  *            MISC_SHARED surface and passes its handle; this process opens it, composes it with
  *            a textured quad into a flip-model swapchain for N frames (default 600) and checks the
  *            composed pixels offscreen. Runs in the console session (relayed from session 0).
+ *   fullscreen N  DWM's present chain without DWM: an exclusive-fullscreen swapchain (primaries,
+ *            SetDisplayMode, Present + RotateResourceIdentities) for N frames (default 300), a
+ *            full-screen colour plus a triangle, both cycling every 30 frames. The TV and
+ *            the KMD's picture dump (Ps4GpuPictureDump, hwtest.py PICTURE) show whether the
+ *            presented primary reached the scan-out: >2 colours = PASS there.
  *   idx      the triangle with a dynamically indexed local array (indexable temp) in the VS
  * Usage: rsid3d11draw.exe [all | tri | quad | frames N | soak S | idx]
  * Session 0 (SSH): modes that present (all, frames, soak) re-run themselves in the interactive
@@ -645,6 +650,65 @@ out_proc:
    return f;
 }
 
+/* ---- exclusive fullscreen: primaries, SetDisplayMode, rotation ---- */
+
+static int
+test_fullscreen(unsigned frames)
+{
+   STEP("fullscreen: window");
+   WNDCLASSW wc = {.lpfnWndProc = DefWindowProcW, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"rsifs"};
+   RegisterClassW(&wc);
+   HWND hwnd = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"rsid3d11draw fullscreen", WS_POPUP | WS_VISIBLE,
+                               0, 0, 640, 480, NULL, NULL, wc.hInstance, NULL);
+   if (!hwnd) {
+      out("FAIL fullscreen: window\n");
+      return 1;
+   }
+   DXGI_SWAP_CHAIN_DESC1 sd = {
+      .Width = 0, .Height = 0, .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2, .SwapEffect = DXGI_SWAP_EFFECT_SEQUENTIAL,
+   };
+   IDXGISwapChain1 *fs;
+   TRY("fullscreen: swapchain", IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)dev, hwnd, &sd, NULL, NULL, &fs));
+   HRESULT hr = IDXGISwapChain1_SetFullscreenState(fs, TRUE, NULL);
+   out("fullscreen: SetFullscreenState 0x%08lx\n", (unsigned long)hr);
+   DXGI_SWAP_CHAIN_DESC1 got;
+   IDXGISwapChain1_GetDesc1(fs, &got);
+   if (SUCCEEDED(hr))
+      TRY("fullscreen: ResizeBuffers to the mode", IDXGISwapChain1_ResizeBuffers(fs, 0, 0, 0, DXGI_FORMAT_UNKNOWN, 0));
+   IDXGISwapChain1_GetDesc1(fs, &got);
+   out("fullscreen: %ux%u, %s\n", got.Width, got.Height, SUCCEEDED(hr) ? "exclusive" : "windowed (not exclusive)");
+
+   const float colours[4][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}};
+   int f = 0;
+   STEP("fullscreen: frames");
+   for (unsigned n = 0; n < frames && !f; n++) {
+      ID3D11Texture2D *bb;
+      ID3D11RenderTargetView *v;
+      if (FAILED(IDXGISwapChain1_GetBuffer(fs, 0, &IID_ID3D11Texture2D, (void **)&bb)) ||
+          FAILED(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)bb, NULL, &v))) {
+         out("FAIL fullscreen: back buffer at frame %u\n", n);
+         f = 1;
+         break;
+      }
+      /* A full-screen colour and a triangle in another colour, both changing every 30 frames:
+       * at least three colours on the scan-out, which is what the picture verdict counts. */
+      ID3D11DeviceContext_ClearRenderTargetView(imm, v, colours[(n / 30) % 4]);
+      draw_tri(v, got.Width, got.Height, colours[(n / 30 + 2) % 4]);
+      ID3D11RenderTargetView_Release(v);
+      ID3D11Texture2D_Release(bb);
+      hr = IDXGISwapChain1_Present(fs, 1, 0);
+      PROGRESS();
+      if (FAILED(hr) && !device_ok("fullscreen Present", hr))
+         f = 1;
+   }
+   IDXGISwapChain1_SetFullscreenState(fs, FALSE, NULL);
+   IDXGISwapChain1_Release(fs);
+   DestroyWindow(hwnd);
+   out("fullscreen: %s (%u frames)\n", f ? "FAIL" : "ok", frames);
+   return f;
+}
+
 /* ---- swapchain loop ---- */
 
 static int
@@ -855,7 +919,8 @@ main(int argc, char **argv)
    }
    DWORD session = 0;
    ProcessIdToSessionId(GetCurrentProcessId(), &session);
-   if (session == 0 && !child && (all || !strcmp(mode, "frames") || !strcmp(mode, "soak") || !strcmp(mode, "dwm"))) {
+   if (session == 0 && !child && (all || !strcmp(mode, "frames") || !strcmp(mode, "soak") || !strcmp(mode, "dwm") ||
+                                     !strcmp(mode, "fullscreen"))) {
       unsigned budget = 120 + (!strcmp(mode, "soak") ? (arg ? arg : 60) : 0) + (all ? 60 : 0) +
                         (!strcmp(mode, "frames") ? (arg ? arg : 2000) / 10 : (all ? 200 : 0));
       return relay_to_console(argc, argv, budget);
@@ -893,6 +958,8 @@ main(int argc, char **argv)
       fails += test_vb();
    if (all || !strcmp(mode, "share"))
       fails += test_share();
+   if (!strcmp(mode, "fullscreen"))
+      fails += test_fullscreen(arg ? arg : 300);
    if (all || !strcmp(mode, "dwm"))
       fails += test_dwm(arg && !all ? arg : 600);
    if (all || !strcmp(mode, "frames") || !strcmp(mode, "soak")) {

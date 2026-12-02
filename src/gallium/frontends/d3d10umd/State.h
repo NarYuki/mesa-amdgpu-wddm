@@ -63,6 +63,8 @@ struct Shader
 
 struct Query;
 struct ElementLayout;
+struct RenderTargetView;
+struct ShaderResourceView;
 
 struct Device
 {
@@ -98,6 +100,9 @@ struct Device
    /* WddmSurface.cpp: the runtime device's paging queue for its own surfaces. */
    D3DKMT_HANDLE pagingQueue;
    volatile UINT64 *pagingFence;
+   /* Live views, so that RotateResourceIdentities can move them to the rotated storage. */
+   RenderTargetView *renderTargetViews;
+   ShaderResourceView *shaderResourceViews;
 
    D3DDDI_DEVICECALLBACKS KTCallbacks;
    D3D10DDI_CORELAYER_DEVICECALLBACKS UMCallbacks;
@@ -229,6 +234,7 @@ CastPipeBuffer(D3D10DDI_HRESOURCE hResource)
 
 struct RenderTargetView
 {
+   RenderTargetView *next; /* Device::renderTargetViews, for RotateResourceIdentities */
    struct pipe_surface surface;
    D3D10DDI_HRTRENDERTARGETVIEW hRTRenderTargetView;
 };
@@ -384,6 +390,7 @@ CastPipeSamplerState(D3D10DDI_HSAMPLER hSampler)
 
 struct ShaderResourceView
 {
+   ShaderResourceView *next; /* Device::shaderResourceViews, for RotateResourceIdentities */
    struct pipe_sampler_view *handle;
 };
 

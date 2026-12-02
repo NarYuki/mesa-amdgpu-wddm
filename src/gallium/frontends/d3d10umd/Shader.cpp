@@ -1251,6 +1251,11 @@ CreateShaderResourceView(
    }
 
    pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
+   {
+      Device *pDev = CastDevice(hDevice);
+      pSRView->next = pDev->shaderResourceViews;
+      pDev->shaderResourceViews = pSRView;
+   }
 }
 
 
@@ -1333,6 +1338,11 @@ CreateShaderResourceView1(
    }
 
    pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
+   {
+      Device *pDev = CastDevice(hDevice);
+      pSRView->next = pDev->shaderResourceViews;
+      pDev->shaderResourceViews = pSRView;
+   }
 }
 
 
@@ -1360,6 +1370,11 @@ DestroyShaderResourceView(D3D10DDI_HDEVICE hDevice,                           //
    Device *pDevice = CastDevice(hDevice);
    struct pipe_context *pipe = pDevice->pipe;
 
+   for (ShaderResourceView **pp = &pDevice->shaderResourceViews; *pp; pp = &(*pp)->next)
+      if (*pp == pSRView) {
+         *pp = pSRView->next;
+         break;
+      }
    pipe->sampler_view_release(pipe, pSRView->handle);
    pSRView->handle = NULL;
 }

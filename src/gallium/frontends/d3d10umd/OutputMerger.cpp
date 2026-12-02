@@ -130,6 +130,9 @@ CreateRenderTargetView(
    }
 
    pRTView->surface = desc;
+   Device *pDev = CastDevice(hDevice);
+   pRTView->next = pDev->renderTargetViews;
+   pDev->renderTargetViews = pRTView;
 }
 
 
@@ -152,6 +155,12 @@ DestroyRenderTargetView(D3D10DDI_HDEVICE hDevice,                       // IN
    LOG_ENTRYPOINT();
 
    RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
+   Device *pDev = CastDevice(hDevice);
+   for (RenderTargetView **pp = &pDev->renderTargetViews; *pp; pp = &(*pp)->next)
+      if (*pp == pRTView) {
+         *pp = pRTView->next;
+         break;
+      }
 
    pipe_resource_reference(&pRTView->surface.texture, NULL);
 }
