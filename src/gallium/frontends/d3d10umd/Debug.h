@@ -60,11 +60,11 @@ AssertFail(const char *expr, const char *file, unsigned line, const char *functi
 #endif
 
 
-#if 0 && !defined(NDEBUG)
-#define LOG_ENTRYPOINT() DebugPrintf("%s\n", __func__)
-#else
-#define LOG_ENTRYPOINT() (void)0
-#endif
+void D3D10UmdTraceWrite(const char *text);
+void D3D10UmdTraceEntry(const char *function);
+
+/* Entry tracing to the D3D10UMD_TRACE file (Debug.cpp); a no-op when it is unset. */
+#define LOG_ENTRYPOINT() D3D10UmdTraceEntry(__func__)
 
 #define LOG_UNSUPPORTED_ENTRYPOINT() DebugPrintf("%s XXX\n", __func__)
 
