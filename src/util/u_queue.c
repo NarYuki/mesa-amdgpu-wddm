@@ -522,8 +522,12 @@ static void
 util_queue_finish_execute(void *data, void *gdata, int num_thread)
 {
    util_barrier *barrier = data;
-   if (util_barrier_wait(barrier))
-      util_barrier_destroy(barrier);
+   /* util_queue_finish destroys the barrier once every thread's fence has signalled, i.e. after
+    * every thread has left util_barrier_wait. Destroying it here raced on Windows: the mutex +
+    * condvar fallback returns true in every thread, so one worker destroyed the mutex/condvar
+    * while another was still reacquiring it in cnd_wait (access violation in ntdll, PS4
+    * radeonsi UMD, rsid3d11draw 'share' teardown). */
+   util_barrier_wait(barrier);
 }
 
 void
@@ -730,6 +734,7 @@ util_queue_finish(struct util_queue *queue)
    }
 
    free(fences);
+   util_barrier_destroy(&barrier);
 }
 
 int64_t
