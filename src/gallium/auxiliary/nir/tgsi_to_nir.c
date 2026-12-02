@@ -75,6 +75,10 @@ struct ttn_compile {
    nir_variable **inputs;
    nir_variable **outputs;
    nir_variable *samplers[PIPE_MAX_SAMPLERS];
+   /* D3D10-style SAMPLE* opcodes: separate texture (SVIEW) and sampler-state (SAMPLER) units. */
+   nir_variable *textures[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   nir_variable *bare_samplers[PIPE_MAX_SAMPLERS];
+   unsigned sview_targets[PIPE_MAX_SHADER_SAMPLER_VIEWS]; /* TGSI_TEXTURE_* from the SVIEW declarations */
    nir_variable *images[PIPE_MAX_SHADER_IMAGES];
    nir_variable *ssbo[PIPE_MAX_SHADER_BUFFERS];
    uint32_t ubo_sizes[PIPE_MAX_CONSTANT_BUFFERS];
@@ -264,6 +268,8 @@ ttn_emit_declaration(struct ttn_compile *c)
 
       for (i = 0; i < array_size; i++) {
          c->samp_types[decl->Range.First + i] = type;
+         if (decl->Range.First + i < PIPE_MAX_SHADER_SAMPLER_VIEWS)
+            c->sview_targets[decl->Range.First + i] = sview->Resource;
       }
    } else {
       bool is_array = (array_size > 1);
@@ -802,6 +808,7 @@ ttn_get_src(struct ttn_compile *c, struct tgsi_full_src_register *tgsi_fsrc,
    if (tgsi_src->File == TGSI_FILE_NULL) {
       return nir_imm_float(b, 0.0);
    } else if (tgsi_src->File == TGSI_FILE_SAMPLER ||
+              tgsi_src->File == TGSI_FILE_SAMPLER_VIEW ||
               tgsi_src->File == TGSI_FILE_IMAGE ||
               tgsi_src->File == TGSI_FILE_BUFFER) {
       /* Only the index of the resource gets used in texturing, and it will
@@ -1332,6 +1339,221 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
    return nir_pad_vector_imm_int(b, &instr->def, 0, 4);
 }
 
+static nir_variable *
+get_texture_var(struct ttn_compile *c, unsigned binding, enum glsl_sampler_dim dim, bool is_array,
+                enum glsl_base_type base_type, bool txf)
+{
+   nir_variable *var = c->textures[binding];
+   if (!var) {
+      var = nir_variable_create(c->build.shader, nir_var_uniform,
+                                glsl_texture_type(dim, is_array, base_type), "texture");
+      var->data.binding = binding;
+      var->data.explicit_binding = true;
+      c->textures[binding] = var;
+      c->num_samplers = MAX2(c->num_samplers, binding + 1);
+      BITSET_SET(c->build.shader->info.textures_used, binding);
+   }
+   if (txf)
+      BITSET_SET(c->build.shader->info.textures_used_by_txf, binding);
+   return var;
+}
+
+static nir_variable *
+get_bare_sampler_var(struct ttn_compile *c, unsigned binding)
+{
+   nir_variable *var = c->bare_samplers[binding];
+   if (!var) {
+      var = nir_variable_create(c->build.shader, nir_var_uniform, glsl_bare_sampler_type(), "sampler");
+      var->data.binding = binding;
+      var->data.explicit_binding = true;
+      c->bare_samplers[binding] = var;
+      c->num_samplers = MAX2(c->num_samplers, binding + 1);
+      BITSET_SET(c->build.shader->info.samplers_used, binding);
+   }
+   return var;
+}
+
+/* The D3D10 sampling opcodes (the d3d10umd frontend's translation of DXBC):
+ *   SAMPLE      dst, coord, sview, sampler
+ *   SAMPLE_B    ... , bias.x          SAMPLE_L    ... , lod.x
+ *   SAMPLE_D    ... , ddx, ddy        SAMPLE_C    ... , ref.x       SAMPLE_C_LZ ... , ref.x (lod 0)
+ *   SAMPLE_I    dst, coord(int, lod in .w), sview
+ *   SAMPLE_I_MS dst, coord(int), sview, sample.x
+ *   GATHER4     dst, coord, sview, sampler (component = sampler swizzle .x)
+ * The texture comes from the SVIEW unit and its declared target, the sampler state from the SAMPLER
+ * unit, and the result is swizzled by the SVIEW operand's swizzle (DXBC resource swizzle). */
+static nir_def *
+ttn_sample(struct ttn_compile *c, nir_def **src)
+{
+   nir_builder *b = &c->build;
+   struct tgsi_full_instruction *inst = &c->token->FullInstruction;
+   const unsigned opc = inst->Instruction.Opcode;
+   nir_texop op = nir_texop_tex;
+   bool shadow = false, has_sampler = true;
+
+   switch (opc) {
+   case TGSI_OPCODE_SAMPLE:      op = nir_texop_tex; break;
+   case TGSI_OPCODE_SAMPLE_B:    op = nir_texop_txb; break;
+   case TGSI_OPCODE_SAMPLE_L:    op = nir_texop_txl; break;
+   case TGSI_OPCODE_SAMPLE_D:    op = nir_texop_txd; break;
+   case TGSI_OPCODE_SAMPLE_C:    op = nir_texop_tex; shadow = true; break;
+   case TGSI_OPCODE_SAMPLE_C_LZ: op = nir_texop_txl; shadow = true; break;
+   case TGSI_OPCODE_GATHER4:     op = nir_texop_tg4; break;
+   case TGSI_OPCODE_SAMPLE_I:    op = nir_texop_txf; has_sampler = false; break;
+   case TGSI_OPCODE_SAMPLE_I_MS: op = nir_texop_txf_ms; has_sampler = false; break;
+   default:
+      UNREACHABLE("not a SAMPLE opcode");
+   }
+
+   assert(inst->Src[1].Register.File == TGSI_FILE_SAMPLER_VIEW);
+   const unsigned sview = inst->Src[1].Register.Index;
+   const unsigned samp = has_sampler ? inst->Src[2].Register.Index : 0;
+   const unsigned target = sview < PIPE_MAX_SHADER_SAMPLER_VIEWS ? c->sview_targets[sview] : TGSI_TEXTURE_2D;
+
+   enum glsl_sampler_dim dim;
+   bool decl_shadow, is_array;
+   get_texture_info(target ? target : TGSI_TEXTURE_2D, &dim, &decl_shadow, &is_array);
+   if (dim == GLSL_SAMPLER_DIM_BUF || dim == GLSL_SAMPLER_DIM_MS)
+      has_sampler = false;
+   if (op == nir_texop_txf && dim == GLSL_SAMPLER_DIM_MS)
+      op = nir_texop_txf_ms;
+
+   nir_alu_type type = sview < c->num_samp_types ? c->samp_types[sview] : nir_type_float32;
+
+   unsigned num_srcs = 1 /* texture */ + (has_sampler ? 1 : 0) + 1 /* coord */;
+   if (op == nir_texop_txb || op == nir_texop_txl || op == nir_texop_txf_ms ||
+       (op == nir_texop_txf && dim != GLSL_SAMPLER_DIM_BUF))
+      num_srcs++;
+   if (op == nir_texop_txd)
+      num_srcs += 2;
+   if (shadow)
+      num_srcs++;
+   num_srcs += inst->Texture.NumOffsets;
+
+   nir_tex_instr *instr = nir_tex_instr_create(b->shader, num_srcs);
+   instr->op = op;
+   instr->can_speculate = true;
+   instr->sampler_dim = dim;
+   instr->is_array = is_array;
+   instr->is_shadow = shadow;
+   instr->coord_components = glsl_get_sampler_dim_coordinate_components(dim) + (is_array ? 1 : 0);
+   instr->dest_type = shadow ? nir_type_float32 : type;
+   instr->texture_index = sview;
+   instr->sampler_index = samp;
+   if (op == nir_texop_tg4)
+      instr->component = inst->Src[2].Register.SwizzleX;
+
+   unsigned n = 0;
+   nir_variable *tvar = get_texture_var(c, sview, dim, is_array, base_type_for_alu_type(type),
+                                        op == nir_texop_txf || op == nir_texop_txf_ms);
+   instr->src[n++] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &nir_build_deref_var(b, tvar)->def);
+   if (has_sampler) {
+      nir_variable *svar = get_bare_sampler_var(c, samp);
+      instr->src[n++] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &nir_build_deref_var(b, svar)->def);
+   }
+   instr->src[n++] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                         nir_trim_vector(b, src[0], instr->coord_components));
+   switch (opc) {
+   case TGSI_OPCODE_SAMPLE_B:
+      instr->src[n++] = nir_tex_src_for_ssa(nir_tex_src_bias, ttn_channel(b, src[3], X));
+      break;
+   case TGSI_OPCODE_SAMPLE_L:
+      instr->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, ttn_channel(b, src[3], X));
+      break;
+   case TGSI_OPCODE_SAMPLE_C_LZ:
+      instr->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0));
+      break;
+   case TGSI_OPCODE_SAMPLE_D:
+      instr->src[n] = nir_tex_src_for_ssa(nir_tex_src_ddx,
+                                          nir_trim_vector(b, src[3], nir_tex_instr_src_size(instr, n)));
+      n++;
+      instr->src[n] = nir_tex_src_for_ssa(nir_tex_src_ddy,
+                                          nir_trim_vector(b, src[4], nir_tex_instr_src_size(instr, n)));
+      n++;
+      break;
+   default:
+      break;
+   }
+   if (op == nir_texop_txf && dim != GLSL_SAMPLER_DIM_BUF)
+      instr->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, ttn_channel(b, src[0], W));
+   if (op == nir_texop_txf_ms)
+      instr->src[n++] = nir_tex_src_for_ssa(nir_tex_src_ms_index,
+                                            opc == TGSI_OPCODE_SAMPLE_I_MS ? ttn_channel(b, src[2], X)
+                                                                           : nir_imm_int(b, 0));
+   if (shadow)
+      instr->src[n++] = nir_tex_src_for_ssa(nir_tex_src_comparator, ttn_channel(b, src[3], X));
+
+   for (unsigned i = 0; i < inst->Texture.NumOffsets; i++) {
+      struct tgsi_texture_offset *off = &inst->TexOffsets[i];
+      nir_alu_src asrc;
+      memset(&asrc, 0, sizeof(asrc));
+      asrc.src = ttn_src_for_file_and_index(c, off->File, off->Index, NULL, NULL, NULL, true);
+      asrc.swizzle[0] = off->SwizzleX;
+      asrc.swizzle[1] = off->SwizzleY;
+      asrc.swizzle[2] = off->SwizzleZ;
+      asrc.swizzle[3] = TGSI_SWIZZLE_W;
+      instr->src[n] = nir_tex_src_for_ssa(nir_tex_src_offset,
+                                          nir_mov_alu(b, asrc, nir_tex_instr_src_size(instr, n)));
+      n++;
+   }
+   assert(n == num_srcs);
+
+   nir_def_init(&instr->instr, &instr->def, nir_tex_instr_dest_size(instr), 32);
+   nir_builder_instr_insert(b, &instr->instr);
+
+   nir_def *res = shadow ? nir_replicate(b, &instr->def, 4) : nir_pad_vector_imm_int(b, &instr->def, 0, 4);
+   const unsigned swz[4] = {inst->Src[1].Register.SwizzleX, inst->Src[1].Register.SwizzleY,
+                            inst->Src[1].Register.SwizzleZ, inst->Src[1].Register.SwizzleW};
+   return nir_swizzle(b, res, swz, 4);
+}
+
+/* SVIEWINFO dst, lod.x, sview: (width, height, depth/layers, levels) of the SVIEW unit. */
+static nir_def *
+ttn_sviewinfo(struct ttn_compile *c, nir_def **src)
+{
+   nir_builder *b = &c->build;
+   struct tgsi_full_instruction *inst = &c->token->FullInstruction;
+   const unsigned sview = inst->Src[1].Register.Index;
+   const unsigned target = sview < PIPE_MAX_SHADER_SAMPLER_VIEWS ? c->sview_targets[sview] : TGSI_TEXTURE_2D;
+   enum glsl_sampler_dim dim;
+   bool shadow, is_array;
+   get_texture_info(target ? target : TGSI_TEXTURE_2D, &dim, &shadow, &is_array);
+   nir_alu_type type = sview < c->num_samp_types ? c->samp_types[sview] : nir_type_float32;
+   nir_variable *tvar = get_texture_var(c, sview, dim, is_array, base_type_for_alu_type(type), false);
+   const bool has_lod = dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_MS;
+
+   nir_tex_instr *txs = nir_tex_instr_create(b->shader, has_lod ? 2 : 1);
+   txs->op = nir_texop_txs;
+   txs->dest_type = nir_type_uint32;
+   txs->can_speculate = true;
+   txs->sampler_dim = dim;
+   txs->is_array = is_array;
+   txs->texture_index = sview;
+   txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &nir_build_deref_var(b, tvar)->def);
+   if (has_lod)
+      txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, ttn_channel(b, src[0], X));
+   nir_def_init(&txs->instr, &txs->def, nir_tex_instr_dest_size(txs), 32);
+   nir_builder_instr_insert(b, &txs->instr);
+   nir_def *res = nir_pad_vector_imm_int(b, &txs->def, 0, 4);
+
+   if (has_lod) {
+      nir_tex_instr *qlv = nir_tex_instr_create(b->shader, 1);
+      qlv->op = nir_texop_query_levels;
+      qlv->dest_type = nir_type_uint32;
+      qlv->can_speculate = true;
+      qlv->sampler_dim = dim;
+      qlv->is_array = is_array;
+      qlv->texture_index = sview;
+      qlv->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &nir_build_deref_var(b, tvar)->def);
+      nir_def_init(&qlv->instr, &qlv->def, 1, 32);
+      nir_builder_instr_insert(b, &qlv->instr);
+      res = nir_vector_insert_imm(b, res, &qlv->def, 3);
+   } else {
+      res = nir_vector_insert_imm(b, res, nir_imm_int(b, 1), 3);
+   }
+   return res;
+}
+
 /* TGSI_OPCODE_TXQ is actually two distinct operations:
  *
  *     dst.x = texture\_width(unit, lod)
@@ -1856,6 +2078,22 @@ ttn_emit_instruction(struct ttn_compile *c)
 
    case TGSI_OPCODE_TXQ:
       dst = ttn_txq(c, src);
+      break;
+
+   case TGSI_OPCODE_SAMPLE:
+   case TGSI_OPCODE_SAMPLE_B:
+   case TGSI_OPCODE_SAMPLE_L:
+   case TGSI_OPCODE_SAMPLE_D:
+   case TGSI_OPCODE_SAMPLE_C:
+   case TGSI_OPCODE_SAMPLE_C_LZ:
+   case TGSI_OPCODE_SAMPLE_I:
+   case TGSI_OPCODE_SAMPLE_I_MS:
+   case TGSI_OPCODE_GATHER4:
+      dst = ttn_sample(c, src);
+      break;
+
+   case TGSI_OPCODE_SVIEWINFO:
+      dst = ttn_sviewinfo(c, src);
       break;
 
    case TGSI_OPCODE_LOAD:

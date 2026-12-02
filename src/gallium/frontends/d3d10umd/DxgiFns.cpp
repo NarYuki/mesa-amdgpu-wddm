@@ -38,6 +38,11 @@
 
 #include "Debug.h"
 
+#include "util/box.h"
+#include "util/u_math.h"
+#include "pipe/p_context.h"
+#include "pipe/p_screen.h"
+
 #include "util/format/u_format.h"
 
 
@@ -52,6 +57,81 @@
  * ----------------------------------------------------------------------
  */
 
+/*
+ * Present for screens without flush_frontbuffer (hardware drivers such as radeonsi on WDDM): read the
+ * surface back through texture_map and StretchDIBits it into the window that the DXGI context names
+ * (the same D3DKMT_PRESENT the GDI software winsys draws into). Correct but CPU-bound; the GPU path
+ * into the runtime's allocations (pfnPresentCb) replaces it later.
+ * Copyright (c) 2026 the ps4-uefi authors, MIT (this function and its helper).
+ */
+static HRESULT
+PresentByGdi(struct Device *device, struct pipe_resource *res, void *dxgi_context)
+{
+   struct pipe_context *pipe = device->pipe;
+   D3DKMT_PRESENT *kmt = (D3DKMT_PRESENT *)dxgi_context;
+   HWND hwnd = kmt ? kmt->hWindow : NULL;
+   if (!res || !hwnd)
+      return S_OK;
+
+   const enum pipe_format f = res->format;
+   const bool bgra = f == PIPE_FORMAT_B8G8R8A8_UNORM || f == PIPE_FORMAT_B8G8R8X8_UNORM ||
+                     f == PIPE_FORMAT_B8G8R8A8_SRGB || f == PIPE_FORMAT_B8G8R8X8_SRGB;
+   const bool rgba = f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_R8G8B8X8_UNORM ||
+                     f == PIPE_FORMAT_R8G8B8A8_SRGB;
+   if (!bgra && !rgba) {
+      LOG_UNSUPPORTED(true);
+      return S_OK;
+   }
+
+   const unsigned w = res->width0, h = res->height0;
+   struct pipe_box box;
+   u_box_2d(0, 0, w, h, &box);
+   struct pipe_transfer *xfer = NULL;
+   const uint8_t *map = (const uint8_t *)pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &xfer);
+   if (!map)
+      return E_OUTOFMEMORY;
+
+   uint32_t *bits = (uint32_t *)malloc((size_t)w * h * 4);
+   if (bits) {
+      for (unsigned y = 0; y < h; y++) {
+         const uint32_t *row = (const uint32_t *)(map + (size_t)y * xfer->stride);
+         uint32_t *dst = bits + (size_t)y * w;
+         if (bgra) {
+            memcpy(dst, row, w * 4);
+         } else {
+            for (unsigned x = 0; x < w; x++) {
+               uint32_t p = row[x];
+               dst[x] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
+            }
+         }
+      }
+   }
+   pipe->texture_unmap(pipe, xfer);
+   if (!bits)
+      return E_OUTOFMEMORY;
+
+   BITMAPINFO bmi;
+   memset(&bmi, 0, sizeof bmi);
+   bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+   bmi.bmiHeader.biWidth = (LONG)w;
+   bmi.bmiHeader.biHeight = -(LONG)h; /* top-down */
+   bmi.bmiHeader.biPlanes = 1;
+   bmi.bmiHeader.biBitCount = 32;
+   bmi.bmiHeader.biCompression = BI_RGB;
+
+   RECT rc;
+   HDC hdc = GetDC(hwnd);
+   if (hdc) {
+      if (!GetClientRect(hwnd, &rc) || rc.right <= rc.left || rc.bottom <= rc.top)
+         SetRect(&rc, 0, 0, (int)w, (int)h);
+      StretchDIBits(hdc, 0, 0, rc.right - rc.left, rc.bottom - rc.top, 0, 0, (int)w, (int)h, bits, &bmi,
+                    DIB_RGB_COLORS, SRCCOPY);
+      ReleaseDC(hwnd, hdc);
+   }
+   free(bits);
+   return S_OK;
+}
+
 HRESULT APIENTRY
 _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
 {
@@ -60,9 +140,17 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
 
    struct Device *device = CastDevice(pPresentData->hDevice);
    Resource *pSrcResource = CastResource(pPresentData->hSurfaceToPresent);
+   struct pipe_screen *screen = device->pipe->screen;
+
+   if (!screen->flush_frontbuffer) {
+      HRESULT hr = PresentByGdi(device, pSrcResource ? pSrcResource->resource : NULL,
+                                pPresentData->pDXGIContext);
+      device->pipe->flush(device->pipe, NULL, 0);
+      return hr;
+   }
 
    device->pipe->flush(device->pipe, NULL, 0);
-   device->pipe->screen->flush_frontbuffer(device->pipe->screen, device->pipe, 
+   screen->flush_frontbuffer(screen, device->pipe,
       pSrcResource->resource, 0, 0, pPresentData->pDXGIContext, 0, NULL);
 
    return S_OK;
@@ -256,7 +344,31 @@ _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResour
 HRESULT APIENTRY
 _Blt(DXGI_DDI_ARG_BLT *Blt)
 {
-   LOG_UNSUPPORTED_ENTRYPOINT();
+   LOG_ENTRYPOINT();
 
+   /* A plain (optionally stretching/converting) copy between two 2D resources through pipe->blit;
+    * rotation and resolve are not handled. (c) 2026 the ps4-uefi authors, MIT. */
+   struct pipe_context *pipe = CastPipeDevice(Blt->hDevice);
+   struct pipe_resource *dst = CastPipeResource(Blt->hDstResource);
+   struct pipe_resource *src = CastPipeResource(Blt->hSrcResource);
+   if (!pipe || !dst || !src || Blt->DstRight <= Blt->DstLeft || Blt->DstBottom <= Blt->DstTop) {
+      LOG_UNSUPPORTED(true);
+      return S_OK;
+   }
+   LOG_UNSUPPORTED(Blt->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY && Blt->Rotate != DXGI_DDI_MODE_ROTATION_UNSPECIFIED);
+
+   struct pipe_blit_info info;
+   memset(&info, 0, sizeof info);
+   info.dst.resource = dst;
+   info.dst.level = Blt->DstSubresource % (dst->last_level + 1);
+   info.dst.format = dst->format;
+   u_box_2d(Blt->DstLeft, Blt->DstTop, Blt->DstRight - Blt->DstLeft, Blt->DstBottom - Blt->DstTop, &info.dst.box);
+   info.src.resource = src;
+   info.src.level = Blt->SrcSubresource % (src->last_level + 1);
+   info.src.format = src->format;
+   u_box_2d(0, 0, u_minify(src->width0, info.src.level), u_minify(src->height0, info.src.level), &info.src.box);
+   info.mask = PIPE_MASK_RGBA;
+   info.filter = PIPE_TEX_FILTER_LINEAR;
+   pipe->blit(pipe, &info);
    return S_OK;
 }

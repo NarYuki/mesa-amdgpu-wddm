@@ -9,7 +9,10 @@
  *            blt model if flip is refused), an offscreen draw check every 500 frames
  *   soak S   the same for S seconds, fps every 10 s, device-removed checked every frame
  *   idx      the triangle with a dynamically indexed local array (indexable temp) in the VS
- * Usage: rsid3d11draw.exe [all | tri | quad | frames N | soak S | idx]   (all = tri quad frames 2000
+ * Usage: rsid3d11draw.exe [all | tri | quad | frames N | soak S | idx]
+ * Session 0 (SSH): modes that present (all, frames, soak) re-run themselves in the interactive
+ * console session through a one-shot scheduled task (schtasks /IT, same user, which must be
+ * logged on at the console), wait for the verdict, print the child's log and return its result.   (all = tri quad frames 2000
  * soak 60). Shaders are compiled at run time with the system's d3dcompiler_47.dll.
  * Bounded: a watchdog ends the process with FAIL when no step or frame progresses for 20 s; fatal
  * exceptions are logged with a module+RVA stack. Log and verdict in rsid3d11draw.txt; exit 0 on PASS.
@@ -494,14 +497,108 @@ run_frames(unsigned count, unsigned seconds)
    }
 }
 
+static char g_log_path[MAX_PATH];
+
+static void
+log_path_init(void)
+{
+   char exe[MAX_PATH];
+   DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
+   char *slash = n ? strrchr(exe, '\\') : NULL;
+   if (slash) {
+      slash[1] = 0;
+      snprintf(g_log_path, sizeof g_log_path, "%srsid3d11draw.txt", exe);
+   } else {
+      snprintf(g_log_path, sizeof g_log_path, "rsid3d11draw.txt");
+   }
+}
+
+static int
+run_cmd(const char *cmd)
+{
+   STARTUPINFOA si = {.cb = sizeof si};
+   PROCESS_INFORMATION pi;
+   char buf[2048];
+   snprintf(buf, sizeof buf, "%s", cmd);
+   if (!CreateProcessA(NULL, buf, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+      return -1;
+   WaitForSingleObject(pi.hProcess, 60000);
+   DWORD code = 1;
+   GetExitCodeProcess(pi.hProcess, &code);
+   CloseHandle(pi.hProcess);
+   CloseHandle(pi.hThread);
+   return (int)code;
+}
+
+/* Session 0 has no desktop for a swapchain (0x887a0022): run the same command line in the console
+ * session via a scheduled task with /IT, then relay its log. Returns the exit code to use. */
+static int
+relay_to_console(int argc, char **argv, unsigned budget_s)
+{
+   char exe[MAX_PATH], args[512] = "", cmd[2048];
+   GetModuleFileNameA(NULL, exe, MAX_PATH);
+   for (int i = 1; i < argc; i++) {
+      strncat(args, " ", sizeof args - strlen(args) - 1);
+      strncat(args, argv[i], sizeof args - strlen(args) - 1);
+   }
+   DeleteFileA(g_log_path);
+   printf("session 0: running in the console session through schtasks /IT (up to %u s)\n", budget_s);
+   fflush(stdout);
+   snprintf(cmd, sizeof cmd,
+            "schtasks /Create /F /TN rsid3d11draw /SC ONCE /ST 23:59 /IT /RL HIGHEST /TR \"\\\"%s\\\"%s --child\"",
+            exe, args);
+   if (run_cmd(cmd) != 0 || run_cmd("schtasks /Run /TN rsid3d11draw") != 0) {
+      printf("FAIL schtasks could not create or start the task (is this user logged on at the console?)\n"
+             "rsid3d11draw: FAIL\n");
+      run_cmd("schtasks /Delete /F /TN rsid3d11draw");
+      return 1;
+   }
+   int result = 2; /* no verdict */
+   ULONGLONG end = GetTickCount64() + (ULONGLONG)budget_s * 1000;
+   while (GetTickCount64() < end) {
+      Sleep(1000);
+      FILE *f = fopen(g_log_path, "r");
+      if (!f)
+         continue;
+      char line[512];
+      while (fgets(line, sizeof line, f))
+         if (!strncmp(line, "rsid3d11draw: ", 14))
+            result = strstr(line, "PASS") ? 0 : 1;
+      fclose(f);
+      if (result != 2)
+         break;
+   }
+   FILE *f = fopen(g_log_path, "r");
+   if (f) {
+      char line[512];
+      while (fgets(line, sizeof line, f))
+         fputs(line, stdout);
+      fclose(f);
+   }
+   if (result == 2)
+      printf("FAIL no verdict from the console run within %u s\nrsid3d11draw: FAIL\n", budget_s);
+   run_cmd("schtasks /Delete /F /TN rsid3d11draw");
+   return result == 0 ? 0 : 1;
+}
+
 int
 main(int argc, char **argv)
 {
    const char *mode = argc > 1 ? argv[1] : "all";
-   unsigned arg = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 0) : 0;
+   unsigned arg = argc > 2 && strcmp(argv[2], "--child") ? (unsigned)strtoul(argv[2], NULL, 0) : 0;
    int all = !strcmp(mode, "all"), fails = 0;
+   int child = !strcmp(argv[argc - 1], "--child");
 
-   vlog = fopen("rsid3d11draw.txt", "w");
+   log_path_init();
+   DWORD session = 0;
+   ProcessIdToSessionId(GetCurrentProcessId(), &session);
+   if (session == 0 && !child && (all || !strcmp(mode, "frames") || !strcmp(mode, "soak"))) {
+      unsigned budget = 120 + (!strcmp(mode, "soak") ? (arg ? arg : 60) : 0) + (all ? 60 : 0) +
+                        (!strcmp(mode, "frames") ? (arg ? arg : 2000) / 10 : (all ? 200 : 0));
+      return relay_to_console(argc, argv, budget);
+   }
+
+   vlog = fopen(g_log_path, "w");
    g_main_thread = GetCurrentThreadId();
    g_progress = GetTickCount64();
    AddVectoredExceptionHandler(1, on_exception);
