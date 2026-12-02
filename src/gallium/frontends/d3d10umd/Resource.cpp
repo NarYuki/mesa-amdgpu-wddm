@@ -977,6 +977,8 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
    struct pipe_context *pipe = pDevice->pipe;
    Resource *pDstResource = CastResource(hDstResource);
    struct pipe_resource *dst_resource = pDstResource->resource;
+   if (!dst_resource)
+      return; /* its creation failed (out of memory) and said so */
    pDstResource->writeVersion++;
    if (pDstResource->wddmShared)
       pDevice->sharedDirty = TRUE;
