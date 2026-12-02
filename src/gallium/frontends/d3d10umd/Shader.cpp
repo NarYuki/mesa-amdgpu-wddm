@@ -37,6 +37,8 @@
 #include "Query.h"
 
 #include "Debug.h"
+#include "util/u_upload_mgr.h"
+#include "util/box.h"
 #include "Format.h"
 
 #include "tgsi/tgsi_ureg.h"
@@ -155,6 +157,51 @@ DeleteEmptyShader(Device *pDevice,
  * ----------------------------------------------------------------------
  */
 
+#ifdef D3D10UMD_HW_SCREEN
+/*
+ * Before a draw: for every stage whose constant buffer 0 is bound, copy the D3D buffer into a fresh
+ * region of the driver's constant upload buffer (32-bit addressed) with a GPU copy, in the same
+ * command stream before the draw, and bind that region as gallium constant buffer 0. Skipped
+ * while neither the binding nor the buffer's contents (Resource::writeVersion) changed.
+ * (c) 2026 the ps4-uefi authors, MIT.
+ */
+void
+UpdateConstantBuffer0(Device *pDevice)
+{
+   struct pipe_context *pipe = pDevice->pipe;
+   for (unsigned st = 0; st < MESA_SHADER_STAGES; st++) {
+      Resource *r = pDevice->cb0[st];
+      const UINT64 version = r ? r->writeVersion : 0;
+      if (pDevice->cb0Version[st] == version)
+         continue; /* SetConstantBuffers sets ~0 to force a relay */
+      struct pipe_resource *src = r ? r->resource : NULL;
+      struct pipe_constant_buffer cb;
+      memset(&cb, 0, sizeof cb);
+      if (src && pipe->const_uploader) {
+         unsigned offset = 0;
+         struct pipe_resource *dst = NULL;
+         void *ptr = NULL;
+         u_upload_alloc_ref(pipe->const_uploader, 0, src->width0, 256, &offset, &dst, &ptr);
+         if (dst) {
+            struct pipe_box box;
+            u_box_1d(0, src->width0, &box);
+            pipe->resource_copy_region(pipe, dst, 0, offset, 0, 0, src, 0, &box);
+            cb.buffer = dst;
+            cb.buffer_offset = offset;
+            cb.buffer_size = src->width0;
+         }
+         pipe->set_constant_buffer(pipe, (mesa_shader_stage)st, 0, cb.buffer ? &cb : NULL);
+         pipe_resource_reference(&dst, NULL);
+      } else {
+         pipe->set_constant_buffer(pipe, (mesa_shader_stage)st, 0, NULL);
+      }
+      pDevice->cb0Version[st] = version;
+   }
+   pDevice->cb0Dirty = FALSE;
+}
+#endif
+
+
 static void
 SetConstantBuffers(mesa_shader_stage shader_type,    // IN
                    D3D10DDI_HDEVICE hDevice,             // IN
@@ -166,6 +213,18 @@ SetConstantBuffers(mesa_shader_stage shader_type,    // IN
    struct pipe_context *pipe = pDevice->pipe;
 
    for (UINT i = 0; i < NumBuffers; i++) {
+#ifdef D3D10UMD_HW_SCREEN
+      if (StartBuffer + i == 0 && !pipe->screen->flush_frontbuffer) {
+         /* radeonsi takes gallium constant buffer 0 only from a 32-bit address (its own
+          * const_uploader) and silently ignores any other buffer there: every D3D cb0 read as
+          * zero (PS4: all DWM draws black). Remember the D3D buffer; UpdateConstantBuffer0
+          * copies it into the upload buffer before draws. */
+         pDevice->cb0[shader_type] = CastResource(phBuffers[i]);
+         pDevice->cb0Version[shader_type] = ~0ull;
+         pDevice->cb0Dirty = TRUE;
+         continue;
+      }
+#endif
       struct pipe_constant_buffer cb;
       memset(&cb, 0, sizeof cb);
       cb.buffer = CastPipeResource(phBuffers[i]);

@@ -161,4 +161,8 @@ void APIENTRY DestroyShaderResourceView(D3D10DDI_HDEVICE hDevice,
 void APIENTRY GenMips(D3D10DDI_HDEVICE hDevice,
              D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView);
 
+#ifdef D3D10UMD_HW_SCREEN
+void UpdateConstantBuffer0(Device *pDevice);
+#endif
+
 #endif   /* SHADER_H */

@@ -104,6 +104,9 @@ ResolveState(Device *pDevice)
       }
       pipe->bind_gs_state(pipe, gs->handle);
    }
+#ifdef D3D10UMD_HW_SCREEN
+   UpdateConstantBuffer0(pDevice);
+#endif
    const BOOL velems_changed = pDevice->velems_changed;
    update_velems(pDevice);
 

@@ -65,6 +65,7 @@ struct Query;
 struct ElementLayout;
 struct RenderTargetView;
 struct ShaderResourceView;
+struct Resource;
 
 struct Device
 {
@@ -103,6 +104,12 @@ struct Device
    /* Live views, so that RotateResourceIdentities can move them to the rotated storage. */
    RenderTargetView *renderTargetViews;
    ShaderResourceView *shaderResourceViews;
+   /* Constant buffer slot 0 per stage, relayed into the driver's 32-bit constant upload buffer
+    * before draws (Shader.cpp UpdateConstantBuffer0): the D3D buffer, and what was relayed. */
+   Resource *cb0[MESA_SHADER_STAGES];
+   struct pipe_resource *cb0Relayed[MESA_SHADER_STAGES];
+   UINT64 cb0Version[MESA_SHADER_STAGES];
+   BOOL cb0Dirty;
 
    D3DDDI_DEVICECALLBACKS KTCallbacks;
    D3D10DDI_CORELAYER_DEVICECALLBACKS UMCallbacks;
@@ -181,6 +188,7 @@ struct Resource
    UINT wddmPitch;
    BOOL wddmOwned;
    struct pipe_resource *wddmSurface;
+   UINT64 writeVersion; /* bumped by every write path; Shader.cpp's constant buffer 0 relay */
    DXGI_FORMAT Format;
    UINT MipLevels;
    UINT NumSubResources;

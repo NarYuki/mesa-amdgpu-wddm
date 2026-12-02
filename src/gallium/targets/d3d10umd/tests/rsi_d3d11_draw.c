@@ -670,6 +670,26 @@ test_dwmlike(unsigned frames)
    /* Bisect: each feature alone. White = the CB tint, red = ps_red, red at the centre (x=32 is
     * the right half of the texture: green) for the texture. */
    int parts = 0;
+   /* Is the data in the constant buffer at all? Read it back through a staging buffer. */
+   {
+      D3D11_BUFFER_DESC bd = {.ByteWidth = 32, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+      ID3D11Buffer *st;
+      D3D11_MAPPED_SUBRESOURCE m;
+      int ok = 0;
+      if (SUCCEEDED(ID3D11Device_CreateBuffer(dev, &bd, NULL, &st))) {
+         ID3D11DeviceContext_CopyResource(imm, (ID3D11Resource *)st, (ID3D11Resource *)g_cb_immutable);
+         if (SUCCEEDED(ID3D11DeviceContext_Map(imm, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) {
+            const float *f = m.pData;
+            out("  constant buffer contents through a copy: %.2f %.2f %.2f %.2f | %.2f %.2f %.2f %.2f\n", f[0], f[1],
+                f[2], f[3], f[4], f[5], f[6], f[7]);
+            ok = f[0] == 1 && f[4] == 1 && f[7] == 1;
+            ID3D11DeviceContext_Unmap(imm, (ID3D11Resource *)st, 0);
+         }
+         ID3D11Buffer_Release(st);
+      }
+      out("  part %-28s %s\n", "constant buffer data (copy)", ok ? "ok" : "FAIL");
+      parts += !ok;
+   }
    parts += dwm_part("baseline (ps_red, Draw)", 0xff0000ff, NULL, &d, ps_red, 0);
    parts += dwm_part("DrawIndexed (index buffer)", 0xff0000ff, set_ib, &d, ps_red, 1);
    parts += dwm_part("scissor (left 48 of 64)", 0xff0000ff, set_scissor, &d, ps_red, 0);

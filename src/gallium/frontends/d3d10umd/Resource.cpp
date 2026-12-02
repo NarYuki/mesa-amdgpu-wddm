@@ -342,6 +342,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
       return;
    }
 
+   pResource->writeVersion = 1;
    pResource->NumSubResources = pCreateResource->MipLevels * pCreateResource->ArraySize;
    pResource->transfers = (struct pipe_transfer **)calloc(pResource->NumSubResources,
                                                           sizeof *pResource->transfers);
@@ -622,6 +623,7 @@ ResourceUnmap(D3D10DDI_HDEVICE hDevice,      // IN
    Resource *pResource = CastResource(hResource);
 
    assert(SubResource < pResource->NumSubResources);
+   pResource->writeVersion++;
 
    if (pResource->transfers[SubResource]) {
       if (pResource->buffer) {
@@ -716,6 +718,7 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
    Resource *pDstResource = CastResource(hDstResource);
    Resource *pSrcResource = CastResource(hSrcResource);
    struct pipe_resource *dst_resource = pDstResource->resource;
+   pDstResource->writeVersion++;
    struct pipe_resource *src_resource = pSrcResource->resource;
    bool compatible;
 
@@ -785,6 +788,7 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
    if (!CheckPredicate(pDevice)) {
       return;
    }
+   CastResource(hDstResource)->writeVersion++;
 
    struct pipe_context *pipe = pDevice->pipe;
    Resource *pDstResource = CastResource(hDstResource);
@@ -930,6 +934,7 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
    struct pipe_context *pipe = pDevice->pipe;
    Resource *pDstResource = CastResource(hDstResource);
    struct pipe_resource *dst_resource = pDstResource->resource;
+   pDstResource->writeVersion++;
 
    unsigned level;
    struct pipe_box box;
