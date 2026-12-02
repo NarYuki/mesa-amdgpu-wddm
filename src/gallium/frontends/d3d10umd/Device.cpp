@@ -299,6 +299,19 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnBlt =
       _Blt;
 
+#ifdef D3D10UMD_HW_SCREEN
+   /* A hardware screen presents through DWM's shared surfaces like any GPU driver: redirected Blts into a window's
+    * surface and flip-model chains bound to a composition surface. DXGI_STATUS_NO_REDIRECTION (below, right for a
+    * software rasterizer that draws into the window by GDI) made DXGI present every window chain as an unredirected
+    * Blt, which dxgkrnl refuses under DWM (STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE), and every flip-model chain without
+    * a logical surface (STATUS_INVALID_HANDLE): found 2026-12-02. D3D10UMD_REDIRECTION=0 restores the old answer. */
+   {
+      char v[8];
+      DWORD n = GetEnvironmentVariableA("D3D10UMD_REDIRECTION", v, sizeof v);
+      if (!(n && n < sizeof v && v[0] == '0'))
+         return S_OK;
+   }
+#endif
    if (0) {
       return S_OK;
    } else {

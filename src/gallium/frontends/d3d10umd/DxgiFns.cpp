@@ -221,12 +221,13 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
     * 2026-12-02) and pfnPresentCb still returns S_OK, so the window stayed empty. Those go to the window by GDI
     * until redirected presents work; composition and flip-model presents (no window) take the runtime path. */
    const D3DKMT_PRESENT *kmt_present = (const D3DKMT_PRESENT *)pPresentData->pDXGIContext;
-   /* D3D10UMD_WINDOW_PRESENT=runtime: the runtime path for these too (to try redirected presents). */
+   /* Since CreateDevice answers S_OK (redirection on), DXGI presents a window chain into DWM's surface of the
+    * window, so these take the runtime path too. D3D10UMD_WINDOW_PRESENT=gdi or =bridge: the older ways, to compare. */
    static int window_by_runtime = -1;
    if (window_by_runtime < 0) {
       char v[16];
       DWORD n = GetEnvironmentVariableA("D3D10UMD_WINDOW_PRESENT", v, sizeof v);
-      window_by_runtime = n && n < sizeof v && !strcmp(v, "runtime");
+      window_by_runtime = !(n && n < sizeof v && (!strcmp(v, "gdi") || !strcmp(v, "bridge")));
    }
    const bool to_window = kmt_present && kmt_present->hWindow != NULL && !window_by_runtime;
    if (!screen->flush_frontbuffer && pSrcResource && pSrcResource->resource && WddmSurfacesEnabled(device) && !to_window) {
