@@ -221,16 +221,32 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
     * 2026-12-02) and pfnPresentCb still returns S_OK, so the window stayed empty. Those go to the window by GDI
     * until redirected presents work; composition and flip-model presents (no window) take the runtime path. */
    const D3DKMT_PRESENT *kmt_present = (const D3DKMT_PRESENT *)pPresentData->pDXGIContext;
-   /* Since CreateDevice answers S_OK (redirection on), DXGI presents a window chain into DWM's surface of the
-    * window, so these take the runtime path too. D3D10UMD_WINDOW_PRESENT=gdi or =bridge: the older ways, to compare. */
-   static int window_by_runtime = -1;
-   if (window_by_runtime < 0) {
+   /* A present that names a window is a blt-model chain (a flip-model chain has no window here: it is bound to a
+    * composition surface). With redirection on (CreateDevice answers S_OK) dxgkrnl admits it, but copies the frame
+    * on the CPU out of the VRAM back buffer into the window's system-memory redirection surface: 78 ms for 1280x720
+    * (ETW: VIDMM_BEGINCPUACCESS_WAIT inside DxgkPresent, 2026-12-02). So these go through the window bridge, which
+    * keeps the frame on the GPU (one blit into a composition swap chain, then a flip). D3D10UMD_WINDOW_PRESENT =
+    * runtime (dxgkrnl's CPU copy) or gdi (the UMD's own readback) are the older ways; both are also the fallbacks. */
+   static int window_mode = -1;      /* 0 bridge, 1 runtime, 2 gdi */
+   if (window_mode < 0) {
       char v[16];
       DWORD n = GetEnvironmentVariableA("D3D10UMD_WINDOW_PRESENT", v, sizeof v);
-      window_by_runtime = !(n && n < sizeof v && (!strcmp(v, "gdi") || !strcmp(v, "bridge")));
+      window_mode = !(n && n < sizeof v) ? 0 : !strcmp(v, "runtime") ? 1 : !strcmp(v, "gdi") ? 2 : 0;
    }
-   const bool to_window = kmt_present && kmt_present->hWindow != NULL && !window_by_runtime;
-   if (!screen->flush_frontbuffer && pSrcResource && pSrcResource->resource && WddmSurfacesEnabled(device) && !to_window) {
+   const bool to_window = kmt_present && kmt_present->hWindow != NULL && !device->windowBridge;
+   if (to_window && window_mode == 0 && pSrcResource && pSrcResource->resource && WddmSurfacesEnabled(device)) {
+      static bool bridge_failed;
+      if (!bridge_failed) {
+         HRESULT hr = PresentByBridge(device, pSrcResource->resource, kmt_present->hWindow, pPresentData->FlipInterval);
+         if (SUCCEEDED(hr))
+            return S_OK;
+         bridge_failed = true;
+         D3D10UmdErrorPrintf("_Present: window bridge %08lx, window presents take the runtime path from now on\n",
+                             (unsigned long)hr);
+      }
+   }
+   const bool to_gdi = to_window && window_mode == 2;
+   if (!screen->flush_frontbuffer && pSrcResource && pSrcResource->resource && WddmSurfacesEnabled(device) && !to_gdi) {
       HRESULT hr = WddmPresent(device, pSrcResource, CastResource(pPresentData->hDstResource),
                                pPresentData->pDXGIContext, pPresentData->Flags.Value);
       if (SUCCEEDED(hr) || hr == DXGI_ERROR_DEVICE_HUNG)
@@ -240,32 +256,6 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
       if (!logged) {
          logged = true;
          DebugPrintf("_Present: runtime present failed %08lx, GDI fallback from now on\n", hr);
-      }
-   }
-#endif
-#ifdef D3D10UMD_HW_SCREEN
-   /* A window present on the GPU through the bridge: only with D3D10UMD_WINDOW_PRESENT=bridge for now. The bridge
-    * itself runs (the frame reaches its swap chain's back buffer on the GPU), but dxgkrnl refuses that swap chain's
-    * redirected flip with STATUS_INVALID_HANDLE: DXGI finds "no output for the swapchain" for every flip-model
-    * chain of this driver and sends a token without a composition binding (measured 2026-12-02 with a plain
-    * application too, umd/test/vktest/comptest.cpp). Until the driver's DDI level gives DXGI its flip model, the
-    * bridge device's Present shows nothing, so the default stays the GDI copy. */
-   if (to_window && pSrcResource && pSrcResource->resource && !device->windowBridge) {
-      static int window_by_bridge = -1;
-      if (window_by_bridge < 0) {
-         char v[16];
-         DWORD n = GetEnvironmentVariableA("D3D10UMD_WINDOW_PRESENT", v, sizeof v);
-         window_by_bridge = n && n < sizeof v && !strcmp(v, "bridge");
-      }
-      if (window_by_bridge) {
-         HRESULT hr = PresentByBridge(device, pSrcResource->resource, kmt_present->hWindow, pPresentData->FlipInterval);
-         if (SUCCEEDED(hr))
-            return S_OK;
-         static bool said;
-         if (!said) {
-            said = true;
-            D3D10UmdErrorPrintf("_Present: window bridge %08lx, this window goes out by GDI\n", (unsigned long)hr);
-         }
       }
    }
 #endif
