@@ -1,0 +1,337 @@
+/*
+ * Copyright © 2026 the ps4-uefi authors
+ * SPDX-License-Identifier: MIT
+ *
+ * Runtime-owned surfaces for hardware screens (radeonsi on the WDDM winsys): primaries, shared
+ * resources (DWM redirection surfaces) and the surfaces that DXGI presents. They are allocated
+ * through the runtime's callbacks (pfnAllocateCb with the KMD's linear-surface contract, LB7A + E26R,
+ * the same blobs the CPU UMD bc250d3d.dll sends), mapped into this process's GPU VA space with
+ * pfnMapGpuVirtualAddressCb, made resident, and imported into the pipe_screen as linear textures
+ * (amdgpu_wddm_import). Present then hands the allocation to pfnPresentCb, so the KMD's present
+ * path (flip or blit) sees the surface the GPU rendered.
+ */
+#include "WddmSurface.h"
+
+#include "Debug.h"
+#include "Format.h"
+#include "State.h"
+
+#include "frontend/winsys_handle.h"
+#include "pipe/p_context.h"
+#include "pipe/p_screen.h"
+#include "util/box.h"
+#include "util/format/u_format.h"
+#include "util/os_time.h"
+#include "util/u_inlines.h"
+
+#include "amdgpu/wddm/amdgpu_wddm_public.h"
+
+/* The KMD contract (bc250kmd wddm.c Bc250Lb7aAdmit). */
+struct Lb7a {
+   UINT magic, version, width, height, pitch, format;
+   UINT64 size;
+};
+static_assert(sizeof(Lb7a) == 32, "LB7A ABI");
+#define LB7A_MAGIC 0x4137424cu
+
+struct E26r {
+   UINT magic, version, shared, cpuAccessFlags; /* PRIMARY = 1, CPU_READ = 2 */
+};
+static_assert(sizeof(E26r) == 16, "E26R v2 ABI");
+#define E26R_MAGIC 0x52363245u
+
+#define LB7A_PITCH_ALIGN 256u
+
+static UINT
+DdiFormatOf(enum pipe_format f)
+{
+   switch (f) {
+   case PIPE_FORMAT_B8G8R8A8_UNORM: return D3DDDIFMT_A8R8G8B8;
+   case PIPE_FORMAT_B8G8R8X8_UNORM: return D3DDDIFMT_X8R8G8B8;
+   case PIPE_FORMAT_R8G8B8A8_UNORM: return D3DDDIFMT_A8B8G8R8;
+   default: return 0;
+   }
+}
+
+static enum pipe_format
+PipeFormatOf(UINT ddi, DXGI_FORMAT *dxgi)
+{
+   switch (ddi) {
+   case D3DDDIFMT_A8R8G8B8: *dxgi = DXGI_FORMAT_B8G8R8A8_UNORM; return PIPE_FORMAT_B8G8R8A8_UNORM;
+   case D3DDDIFMT_X8R8G8B8: *dxgi = DXGI_FORMAT_B8G8R8X8_UNORM; return PIPE_FORMAT_B8G8R8X8_UNORM;
+   case D3DDDIFMT_A8B8G8R8: *dxgi = DXGI_FORMAT_R8G8B8A8_UNORM; return PIPE_FORMAT_R8G8B8A8_UNORM;
+   default: *dxgi = DXGI_FORMAT_UNKNOWN; return PIPE_FORMAT_NONE;
+   }
+}
+
+bool
+WddmSurfacesEnabled(Device *device)
+{
+   static int forced = -1;
+   if (forced < 0) {
+      char v[16];
+      DWORD n = GetEnvironmentVariableA("D3D10UMD_PRESENT", v, sizeof v);
+      forced = (n && n < sizeof v && !_stricmp(v, "gdi")) ? 0 : 1;
+   }
+   const D3DDDI_DEVICECALLBACKS &k = device->KTCallbacks;
+   return forced && !device->pipe->screen->flush_frontbuffer && k.pfnAllocateCb && k.pfnMapGpuVirtualAddressCb &&
+          k.pfnMakeResidentCb && k.pfnCreatePagingQueueCb && k.pfnCreateContextVirtualCb;
+}
+
+bool
+WddmSurfaceFormatSupported(enum pipe_format f)
+{
+   return DdiFormatOf(f) != 0;
+}
+
+static HRESULT
+EnsurePagingQueue(Device *device)
+{
+   if (device->pagingQueue)
+      return S_OK;
+   D3DDDICB_CREATEPAGINGQUEUE q = {};
+   q.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+   HRESULT hr = device->KTCallbacks.pfnCreatePagingQueueCb(device->hDevice, &q);
+   DebugPrintf("wddm-surface: CreatePagingQueue %08lx\n", hr);
+   if (FAILED(hr))
+      return hr;
+   device->pagingQueue = q.hPagingQueue;
+   device->pagingFence = (volatile UINT64 *)q.FenceValueCPUVirtualAddress;
+   return S_OK;
+}
+
+static HRESULT
+WaitPaging(Device *device, UINT64 value)
+{
+   const int64_t end = os_time_get_nano() + 5ll * 1000 * 1000 * 1000;
+   while (device->pagingFence && *device->pagingFence < value) {
+      if (os_time_get_nano() > end)
+         return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+      SwitchToThread();
+   }
+   return device->pagingFence ? S_OK : E_FAIL;
+}
+
+/* Map + resident + import of an allocation this device can use (its own or an opened one). */
+static HRESULT
+MapAndImport(Device *device, Resource *res, D3DKMT_HANDLE allocation, const Lb7a &lb, enum pipe_format format,
+             const struct pipe_resource *templ_in)
+{
+   HRESULT hr = EnsurePagingQueue(device);
+   if (FAILED(hr))
+      return hr;
+
+   const UINT64 bytes = (lb.size + 4095) & ~4095ull;
+   D3DDDI_MAPGPUVIRTUALADDRESS map = {};
+   map.hPagingQueue = device->pagingQueue;
+   map.hAllocation = allocation;
+   map.SizeInPages = bytes / 4096;
+   map.Protection.Write = 1;
+   hr = device->KTCallbacks.pfnMapGpuVirtualAddressCb(device->hDevice, &map);
+   DebugPrintf("wddm-surface: MapGpuVa %08lx va %llx\n", hr, (unsigned long long)map.VirtualAddress);
+   if (FAILED(hr) && hr != E_PENDING)
+      return hr;
+   UINT64 fence = map.PagingFenceValue;
+
+   D3DDDI_MAKERESIDENT mr = {};
+   mr.hPagingQueue = device->pagingQueue;
+   mr.NumAllocations = 1;
+   mr.AllocationList = &allocation;
+   hr = device->KTCallbacks.pfnMakeResidentCb(device->hDevice, &mr);
+   if (FAILED(hr) && hr != E_PENDING)
+      return hr;
+   if (mr.PagingFenceValue > fence)
+      fence = mr.PagingFenceValue;
+   hr = WaitPaging(device, fence);
+   if (FAILED(hr))
+      return hr;
+
+   struct amdgpu_wddm_import im = {};
+   im.allocation = allocation;
+   im.va = map.VirtualAddress;
+   im.size = bytes;
+   struct winsys_handle wh = {};
+   wh.type = WINSYS_HANDLE_TYPE_D3D12_RES;
+   wh.com_obj = &im;
+   wh.stride = lb.pitch;
+   wh.format = format;
+   wh.size = bytes;
+
+   struct pipe_resource templ;
+   if (templ_in) {
+      templ = *templ_in;
+   } else {
+      memset(&templ, 0, sizeof templ);
+      templ.target = PIPE_TEXTURE_2D;
+      templ.width0 = lb.width;
+      templ.height0 = lb.height;
+      templ.depth0 = 1;
+      templ.array_size = 1;
+      templ.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+   }
+   templ.format = format;
+   templ.last_level = 0;
+   templ.nr_samples = templ.nr_storage_samples = 0;
+   templ.bind |= PIPE_BIND_SHARED | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR;
+
+   struct pipe_screen *screen = device->pipe->screen;
+   struct pipe_resource *tex = screen->resource_from_handle(screen, &templ, &wh, 0);
+   if (!tex)
+      return E_OUTOFMEMORY;
+
+   res->wddmAllocation = allocation;
+   res->wddmVa = map.VirtualAddress;
+   res->wddmBytes = bytes;
+   pipe_resource_reference(&res->wddmSurface, NULL);
+   res->wddmSurface = tex;
+   return S_OK;
+}
+
+HRESULT
+WddmCreateSurface(Device *device, Resource *res, const struct pipe_resource *templ, bool primary, bool shared,
+                  UINT vidpn)
+{
+   const UINT format = DdiFormatOf(templ->format);
+   if (!format || templ->target != PIPE_TEXTURE_2D || templ->last_level || templ->array_size != 1)
+      return E_NOTIMPL;
+   if (!res->hRTResource)
+      return E_INVALIDARG;
+   const UINT w = templ->width0, h = templ->height0;
+   if (!w || !h || w > 8192 || h > 8192)
+      return E_INVALIDARG;
+
+   Lb7a lb = {};
+   lb.magic = LB7A_MAGIC;
+   lb.version = 1;
+   lb.width = w;
+   lb.height = h;
+   lb.pitch = (w * 4 + LB7A_PITCH_ALIGN - 1) & ~(LB7A_PITCH_ALIGN - 1);
+   lb.format = format;
+   lb.size = (UINT64)lb.pitch * ((h + 3u) & ~3u);
+
+   D3DDDI_ALLOCATIONINFO2 info = {};
+   info.pPrivateDriverData = &lb;
+   info.PrivateDriverDataSize = sizeof lb;
+   info.Flags.Primary = primary ? 1 : 0;
+   info.VidPnSourceId = vidpn;
+   E26r group = {E26R_MAGIC, 2, shared ? 1u : 0u, (primary ? 1u : 0u) | (shared ? 2u : 0u)};
+   D3DDDICB_ALLOCATE alloc = {};
+   alloc.hResource = res->hRTResource;
+   alloc.pPrivateDriverData = &group;
+   alloc.PrivateDriverDataSize = sizeof group;
+   alloc.NumAllocations = 1;
+   alloc.pAllocationInfo2 = &info;
+   HRESULT hr = device->KTCallbacks.pfnAllocateCb(device->hDevice, &alloc);
+   DebugPrintf("wddm-surface: Allocate %ux%u fmt %u primary %u shared %u: %08lx alloc %x\n", w, h, format, primary,
+               shared, hr, info.hAllocation);
+   if (FAILED(hr))
+      return hr;
+   res->wddmOwned = TRUE;
+   res->wddmPitch = lb.pitch;
+   hr = MapAndImport(device, res, info.hAllocation, lb, templ->format, templ);
+   if (FAILED(hr))
+      WddmReleaseSurface(device, res);
+   return hr;
+}
+
+HRESULT
+WddmOpenSurface(Device *device, Resource *res, const D3D10DDIARG_OPENRESOURCE *open)
+{
+   if (!open || open->NumAllocations != 1 || !open->pOpenAllocationInfo)
+      return E_INVALIDARG;
+   const D3DDDI_OPENALLOCATIONINFO &oi = open->pOpenAllocationInfo[0];
+   if (!oi.pPrivateDriverData || oi.PrivateDriverDataSize < sizeof(Lb7a))
+      return E_INVALIDARG;
+   Lb7a lb;
+   memcpy(&lb, oi.pPrivateDriverData, sizeof lb);
+   DXGI_FORMAT dxgi;
+   enum pipe_format format = PipeFormatOf(lb.format, &dxgi);
+   if (lb.magic != LB7A_MAGIC || format == PIPE_FORMAT_NONE || !lb.width || !lb.height ||
+       lb.pitch < lb.width * 4 || lb.size < (UINT64)lb.pitch * lb.height) {
+      DebugPrintf("wddm-surface: OpenResource: not an LB7A surface this UMD reads (fmt %u)\n", lb.format);
+      return E_INVALIDARG;
+   }
+   res->Format = dxgi;
+   res->MipLevels = 1;
+   res->wddmOwned = FALSE;
+   res->wddmPitch = lb.pitch;
+   HRESULT hr = MapAndImport(device, res, oi.hAllocation, lb, format, NULL);
+   DebugPrintf("wddm-surface: OpenResource %ux%u alloc %x: %08lx\n", lb.width, lb.height, oi.hAllocation, hr);
+   return hr;
+}
+
+void
+WddmReleaseSurface(Device *device, Resource *res)
+{
+   pipe_resource_reference(&res->wddmSurface, NULL);
+   /* The runtime destroys the allocations of its resource (pfnDeallocateCb is for allocations
+    * made without a runtime resource); only the VA mapping is ours to free. */
+   if (res->wddmVa && device->KTCallbacks.pfnFreeGpuVirtualAddressCb) {
+      D3DDDICB_FREEGPUVIRTUALADDRESS f = {};
+      f.BaseAddress = res->wddmVa;
+      f.Size = res->wddmBytes;
+      device->KTCallbacks.pfnFreeGpuVirtualAddressCb(device->hDevice, &f);
+   }
+   res->wddmVa = 0;
+   res->wddmAllocation = 0;
+}
+
+HRESULT
+WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context)
+{
+   struct pipe_context *pipe = device->pipe;
+   struct pipe_resource *s = src->resource;
+
+   /* The presented surface: the resource itself when it is runtime-owned, else a runtime-owned
+    * copy target made once and filled by a GPU blit per present. */
+   if (!src->wddmSurface) {
+      if (!WddmSurfaceFormatSupported(s->format))
+         return E_NOTIMPL;
+      HRESULT hr = WddmCreateSurface(device, src, s, false, false, 0);
+      if (FAILED(hr))
+         return hr;
+   }
+   if (src->wddmSurface != src->resource) {
+      struct pipe_blit_info b;
+      memset(&b, 0, sizeof b);
+      b.src.resource = s;
+      b.src.format = s->format;
+      u_box_2d(0, 0, s->width0, s->height0, &b.src.box);
+      b.dst.resource = src->wddmSurface;
+      b.dst.format = src->wddmSurface->format;
+      u_box_2d(0, 0, s->width0, s->height0, &b.dst.box);
+      b.mask = PIPE_MASK_RGBA;
+      b.filter = PIPE_TEX_FILTER_NEAREST;
+      pipe->blit(pipe, &b);
+   }
+   if (dst && !dst->wddmSurface && dst->resource) {
+      HRESULT hr = WddmCreateSurface(device, dst, dst->resource, false, false, 0);
+      if (FAILED(hr))
+         return hr;
+   }
+
+   /* The KMD's present reads the allocation on its own engine: finish the GPU work first. */
+   struct pipe_fence_handle *fence = NULL;
+   pipe->flush(pipe, &fence, 0);
+   bool done = !fence || pipe->screen->fence_finish(pipe->screen, NULL, fence, 2000ull * 1000 * 1000);
+   pipe->screen->fence_reference(pipe->screen, &fence, NULL);
+   if (!done)
+      return DXGI_ERROR_DEVICE_HUNG;
+
+   if (!device->hContext) {
+      D3DDDICB_CREATECONTEXTVIRTUAL c = {};
+      c.EngineAffinity = 1;
+      HRESULT hr = device->KTCallbacks.pfnCreateContextVirtualCb(device->hDevice, &c);
+      DebugPrintf("wddm-surface: runtime CreateContextVirtual %08lx\n", hr);
+      if (FAILED(hr))
+         return hr;
+      device->hContext = c.hContext;
+   }
+
+   DXGIDDICB_PRESENT p = {};
+   p.hSrcAllocation = src->wddmAllocation;
+   p.hDstAllocation = dst ? dst->wddmAllocation : 0;
+   p.hContext = device->hContext;
+   p.pDXGIContext = dxgi_context;
+   return device->pDXGIBaseCallbacks->pfnPresentCb(device->hDevice, &p);
+}

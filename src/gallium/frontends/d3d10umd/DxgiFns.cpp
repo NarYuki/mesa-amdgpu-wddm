@@ -37,6 +37,9 @@
 #include "State.h"
 
 #include "Debug.h"
+#ifdef D3D10UMD_HW_SCREEN
+#include "WddmSurface.h"
+#endif
 
 #include "util/box.h"
 #include "util/u_math.h"
@@ -142,6 +145,19 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    Resource *pSrcResource = CastResource(pPresentData->hSurfaceToPresent);
    struct pipe_screen *screen = device->pipe->screen;
 
+#ifdef D3D10UMD_HW_SCREEN
+   if (!screen->flush_frontbuffer && pSrcResource && pSrcResource->resource && WddmSurfacesEnabled(device)) {
+      HRESULT hr = WddmPresent(device, pSrcResource, CastResource(pPresentData->hDstResource),
+                               pPresentData->pDXGIContext);
+      if (SUCCEEDED(hr) || hr == DXGI_ERROR_DEVICE_HUNG)
+         return hr;
+      static bool logged;
+      if (!logged) {
+         logged = true;
+         DebugPrintf("_Present: runtime present failed %08lx, GDI fallback from now on\n", hr);
+      }
+   }
+#endif
    if (!screen->flush_frontbuffer) {
       HRESULT hr = PresentByGdi(device, pSrcResource ? pSrcResource->resource : NULL,
                                 pPresentData->pDXGIContext);

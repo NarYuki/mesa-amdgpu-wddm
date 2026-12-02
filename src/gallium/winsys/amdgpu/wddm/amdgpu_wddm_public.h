@@ -29,6 +29,17 @@ struct amdgpu_wddm_adapter {
    int32_t (*query_umd_private)(void *cookie, void *data, uint32_t size);
 };
 
+/* An allocation that someone else created and mapped (the D3D runtime through pfnAllocateCb and
+ * pfnMapGpuVirtualAddressCb, in this process's GPU VA space), imported with resource_from_handle:
+ * whandle.type = WINSYS_HANDLE_TYPE_D3D12_RES, whandle.com_obj = &import. The winsys neither frees
+ * the allocation nor unmaps the VA. */
+struct amdgpu_wddm_import {
+   uint32_t allocation; /* D3DKMT_HANDLE */
+   uint64_t va;
+   uint64_t size;
+   void *cpu;           /* CPU mapping if the owner has one (Lock2), else NULL */
+};
+
 typedef struct pipe_screen *(*amdgpu_wddm_screen_create_t)(struct radeon_winsys *,
                                                            const struct pipe_screen_config *,
                                                            uint64_t);

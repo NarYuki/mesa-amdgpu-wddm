@@ -83,6 +83,30 @@ amdgpu_wddm_fence_wait(struct amdgpu_wddm_winsys *ws, struct amdgpu_wddm_fence *
       return NT_SUCCESS(ws->kmt.WaitForSynchronizationObjectFromCpu(&w)) || fence_signalled(f);
    }
 
+#ifndef AMDGPU_WDDM_HOST_TEST
+   /* Bounded wait without polling: dxgkrnl signals an event when the value is reached, and the
+    * wait on it is bounded. (Sleep-based polling slept a whole timer tick, ~15 ms, per wait: the
+    * 8-15 ms fence latency and the bursty frame rate seen on the PS4.) */
+   {
+      HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+      if (ev) {
+         D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w = {
+            .hDevice = ws->device,
+            .ObjectCount = 1,
+            .ObjectHandleArray = &f->ctx->sync,
+            .FenceValueArray = &f->value,
+            .hAsyncEvent = ev,
+         };
+         bool ok = false;
+         if (NT_SUCCESS(ws->kmt.WaitForSynchronizationObjectFromCpu(&w))) {
+            uint64_t ms = timeout / 1000000 + 1;
+            ok = WaitForSingleObject(ev, ms >= INFINITE ? INFINITE - 1 : (DWORD)ms) == WAIT_OBJECT_0;
+         }
+         CloseHandle(ev);
+         return ok || fence_signalled(f);
+      }
+   }
+#endif
    /* Bounded wait: poll the CPU-visible fence value, so a GPU hang ends in false, not a freeze. */
    int64_t end = os_time_get_nano() + (int64_t)MIN2(timeout, (uint64_t)INT64_MAX / 2);
    while (!fence_signalled(f)) {

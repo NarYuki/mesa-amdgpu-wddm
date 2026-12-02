@@ -76,6 +76,7 @@ struct amdgpu_wddm_bo {
    enum radeon_bo_flag flags;
    struct radeon_bo_metadata md;
    struct amdgpu_wddm_fence *last_fence; /* last submit that used this BO */
+   bool imported;                        /* allocation and VA belong to someone else */
    uint32_t cs_id, cs_index;             /* lookup cache: index in the CS with that id */
 };
 

@@ -37,6 +37,9 @@
 #include "Query.h"
 
 #include "Debug.h"
+#ifdef D3D10UMD_HW_SCREEN
+#include "WddmSurface.h"
+#endif
 
 #include "util/u_math.h"
 #include "util/u_rect.h"
@@ -252,6 +255,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    Resource *pResource = CastResource(hResource);
 
    memset(pResource, 0, sizeof *pResource);
+   pResource->hRTResource = hRTResource.handle;
 
 #if 0
    if (pCreateResource->pPrimaryDesc) {
@@ -307,6 +311,26 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
       }
    }
 
+#ifdef D3D10UMD_HW_SCREEN
+   /* Shared resources (DWM redirection) and primaries live in runtime-owned allocations that other
+    * devices and the KMD's present path can reach (WddmSurface.cpp). */
+   {
+      Device *pDevice = CastDevice(hDevice);
+      const bool shared = (pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0;
+      const bool primary = pCreateResource->pPrimaryDesc != NULL;
+      if ((shared || primary) && WddmSurfacesEnabled(pDevice) && templat.target == PIPE_TEXTURE_2D &&
+          templat.last_level == 0 && templat.array_size == 1 && templat.nr_samples <= 1 &&
+          WddmSurfaceFormatSupported(templat.format)) {
+         HRESULT hr = WddmCreateSurface(pDevice, pResource, &templat, primary, shared,
+                                        primary ? pCreateResource->pPrimaryDesc->VidPnSourceId : 0);
+         if (SUCCEEDED(hr))
+            pipe_resource_reference(&pResource->resource, pResource->wddmSurface);
+         else
+            DebugPrintf("%s: runtime surface failed %08lx, private resource instead\n", __func__, hr);
+      }
+   }
+   if (!pResource->resource)
+#endif
    pResource->resource = screen->resource_create(screen, &templat);
    if (!pResource) {
       DebugPrintf("%s: failed to create resource\n", __func__);
@@ -418,8 +442,24 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
              D3D10DDI_HRESOURCE hResource,                        // IN
              D3D10DDI_HRTRESOURCE hRTResource)                    // IN
 {
+#ifdef D3D10UMD_HW_SCREEN
+   LOG_ENTRYPOINT();
+   Device *pDevice = CastDevice(hDevice);
+   Resource *pResource = CastResource(hResource);
+   memset(pResource, 0, sizeof *pResource);
+   pResource->hRTResource = hRTResource.handle;
+   HRESULT hr = WddmSurfacesEnabled(pDevice) ? WddmOpenSurface(pDevice, pResource, pOpenResource) : E_NOTIMPL;
+   if (FAILED(hr)) {
+      SetError(hDevice, hr == E_NOTIMPL ? E_OUTOFMEMORY : hr);
+      return;
+   }
+   pipe_resource_reference(&pResource->resource, pResource->wddmSurface);
+   pResource->NumSubResources = 1;
+   pResource->transfers = (struct pipe_transfer **)calloc(1, sizeof *pResource->transfers);
+#else
    LOG_UNSUPPORTED_ENTRYPOINT();
    SetError(hDevice, E_OUTOFMEMORY);
+#endif
 }
 
 
@@ -462,6 +502,10 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
    }
    free(pResource->transfers);
 
+#ifdef D3D10UMD_HW_SCREEN
+   if (pResource->wddmSurface || pResource->wddmVa)
+      WddmReleaseSurface(CastDevice(hDevice), pResource);
+#endif
    pipe_resource_reference(&pResource->resource, NULL);
 }
 

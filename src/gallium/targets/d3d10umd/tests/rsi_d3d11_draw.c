@@ -8,6 +8,8 @@
  *   frames N N frames (clear + triangle + Present) on a hidden window's swapchain (flip model,
  *            blt model if flip is refused), an offscreen draw check every 500 frames
  *   soak S   the same for S seconds, fps every 10 s, device-removed checked every frame
+ *   share    DWM-style redirection: a MISC_SHARED texture cleared on this device, opened by a second
+ *            device (OpenSharedResource), read back there
  *   idx      the triangle with a dynamically indexed local array (indexable temp) in the VS
  * Usage: rsid3d11draw.exe [all | tri | quad | frames N | soak S | idx]
  * Session 0 (SSH): modes that present (all, frames, soak) re-run themselves in the interactive
@@ -385,6 +387,62 @@ test_quad(void)
    return f;
 }
 
+/* ---- shared surface (DWM redirection style) ---- */
+
+static int
+test_share(void)
+{
+   const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+   D3D11_TEXTURE2D_DESC td = {
+      .Width = 64, .Height = 64, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+      .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, .MiscFlags = D3D11_RESOURCE_MISC_SHARED,
+   };
+   ID3D11Texture2D *shared, *opened, *stage2;
+   ID3D11RenderTargetView *v;
+   IDXGIResource *dr;
+   HANDLE h = NULL;
+   ID3D11Device *dev2;
+   ID3D11DeviceContext *imm2;
+   D3D_FEATURE_LEVEL got;
+
+   TRY("share: create shared texture", ID3D11Device_CreateTexture2D(dev, &td, NULL, &shared));
+   TRY("share: RTV", ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)shared, NULL, &v));
+   const float c[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+   STEP("share: clear + flush on device 1");
+   ID3D11DeviceContext_ClearRenderTargetView(imm, v, c);
+   ID3D11DeviceContext_Flush(imm);
+   TRY("share: GetSharedHandle", ID3D11Texture2D_QueryInterface(shared, &IID_IDXGIResource, (void **)&dr));
+   TRY("share: GetSharedHandle", IDXGIResource_GetSharedHandle(dr, &h));
+   TRY("share: second device", D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, levels, 2,
+                                                 D3D11_SDK_VERSION, &dev2, &got, &imm2));
+   TRY("share: OpenSharedResource", ID3D11Device_OpenSharedResource(dev2, h, &IID_ID3D11Texture2D, (void **)&opened));
+   td.Usage = D3D11_USAGE_STAGING;
+   td.BindFlags = 0;
+   td.MiscFlags = 0;
+   td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+   TRY("share: staging on device 2", ID3D11Device_CreateTexture2D(dev2, &td, NULL, &stage2));
+   STEP("share: copy on device 2");
+   ID3D11DeviceContext_CopyResource(imm2, (ID3D11Resource *)stage2, (ID3D11Resource *)opened);
+   D3D11_MAPPED_SUBRESOURCE m;
+   TRY("share: Map on device 2", ID3D11DeviceContext_Map(imm2, (ID3D11Resource *)stage2, 0, D3D11_MAP_READ, 0, &m));
+   uint32_t px[64 * 64];
+   for (unsigned y = 0; y < 64; y++)
+      memcpy(px + y * 64, (const char *)m.pData + y * m.RowPitch, 64 * 4);
+   ID3D11DeviceContext_Unmap(imm2, (ID3D11Resource *)stage2, 0);
+   int f = expect(px, 0, 0, 0xff4080bf, "share") | expect(px, 63, 63, 0xff4080bf, "share");
+   STEP("share: release");
+   ID3D11Texture2D_Release(stage2);
+   ID3D11Texture2D_Release(opened);
+   ID3D11DeviceContext_Release(imm2);
+   ID3D11Device_Release(dev2);
+   IDXGIResource_Release(dr);
+   ID3D11RenderTargetView_Release(v);
+   ID3D11Texture2D_Release(shared);
+   out("share: %s\n", f ? "FAIL" : "ok");
+   return f;
+}
+
 /* ---- swapchain loop ---- */
 
 static IDXGISwapChain1 *swap;
@@ -621,6 +679,8 @@ main(int argc, char **argv)
    }
    if (all || !strcmp(mode, "quad"))
       fails += test_quad();
+   if (all || !strcmp(mode, "share"))
+      fails += test_share();
    if (all || !strcmp(mode, "frames") || !strcmp(mode, "soak")) {
       if (create_swapchain()) {
          out("rsid3d11draw: FAIL\n");

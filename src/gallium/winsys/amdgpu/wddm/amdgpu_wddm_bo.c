@@ -18,6 +18,7 @@
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/os_time.h"
+#include "frontend/winsys_handle.h"
 #include "winsys/wddm2/radv_wddm2_bc250.h"
 
 static inline struct amdgpu_wddm_bo *
@@ -101,6 +102,10 @@ bo_destroy(struct radeon_winsys *rws, struct pb_buffer_lean *buf)
    if (bo->last_fence) {
       amdgpu_wddm_fence_wait(ws, bo->last_fence, OS_TIMEOUT_INFINITE);
       amdgpu_wddm_fence_ref(&bo->last_fence, NULL);
+   }
+   if (bo->imported) {
+      FREE(bo);
+      return;
    }
    bo_unmap_cpu(bo);
    if (bo->handle) {
@@ -306,7 +311,27 @@ static struct pb_buffer_lean *
 bo_from_handle(struct radeon_winsys *rws, struct winsys_handle *whandle, unsigned vm_alignment,
                bool is_prime_linear_buffer)
 {
-   return NULL; /* M5: OpenResource2 for DWM redirection surfaces */
+   /* Only the runtime-owned allocations of amdgpu_wddm_public.h. */
+   if (whandle->type != WINSYS_HANDLE_TYPE_D3D12_RES || !whandle->com_obj)
+      return NULL;
+   const struct amdgpu_wddm_import *im = whandle->com_obj;
+   if (!im->allocation || !im->va || !im->size)
+      return NULL;
+   struct amdgpu_wddm_bo *bo = CALLOC_STRUCT(amdgpu_wddm_bo);
+   if (!bo)
+      return NULL;
+   pipe_reference_init(&bo->base.reference, 1);
+   bo->base.size = im->size;
+   bo->base.alignment_log2 = 12;
+   bo->base.placement = RADEON_DOMAIN_VRAM;
+   bo->ws = amdgpu_wddm_winsys(rws);
+   bo->va = im->va;
+   bo->handle = im->allocation;
+   bo->map = im->cpu;
+   bo->initial_domain = RADEON_DOMAIN_VRAM;
+   bo->flags = im->cpu ? 0 : RADEON_FLAG_NO_CPU_ACCESS;
+   bo->imported = true;
+   return &bo->base;
 }
 
 static struct pb_buffer_lean *

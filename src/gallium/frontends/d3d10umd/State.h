@@ -95,6 +95,9 @@ struct Device
 
    HANDLE hDevice;
    HANDLE hContext;
+   /* WddmSurface.cpp: the runtime device's paging queue for its own surfaces. */
+   D3DKMT_HANDLE pagingQueue;
+   volatile UINT64 *pagingFence;
 
    D3DDDI_DEVICECALLBACKS KTCallbacks;
    D3D10DDI_CORELAYER_DEVICECALLBACKS UMCallbacks;
@@ -165,6 +168,14 @@ SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
 
 struct Resource
 {
+   /* WddmSurface.cpp (hardware screens): a runtime-owned allocation behind this resource, either as
+    * the resource itself (shared, primary, opened) or as its present copy target. */
+   HANDLE hRTResource;
+   D3DKMT_HANDLE wddmAllocation;
+   UINT64 wddmVa, wddmBytes;
+   UINT wddmPitch;
+   BOOL wddmOwned;
+   struct pipe_resource *wddmSurface;
    DXGI_FORMAT Format;
    UINT MipLevels;
    UINT NumSubResources;
