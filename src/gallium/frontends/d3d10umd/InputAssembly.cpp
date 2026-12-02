@@ -127,6 +127,12 @@ IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice,                                    
 
    Device *pDevice = CastDevice(hDevice);
    unsigned i;
+   /* An unbound slot is a zero "user buffer" only on drivers that take user vertex buffers
+    * (softpipe/llvmpipe). Without that cap (radeonsi; d3d10umd runs CSO_NO_VBUF) the driver reads
+    * buffer.resource and took a reference on the static `dummy` array: an access violation writing
+    * into the DLL's read-only data (PS4, rsid3d11draw 'vb', dwm.exe). There, unbound is NULL.
+    * (c) 2026 the ps4-uefi authors, MIT (this rule). */
+   const bool user_ok = pDevice->pipe->screen->caps.user_vertex_buffers;
 
    for (i = 0; i < NumBuffers; i++) {
       struct pipe_vertex_buffer *vb = &pDevice->vertex_buffers[StartBuffer + i];
@@ -157,9 +163,10 @@ IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice,                                    
          vb->buffer_offset = 0;
          if (!vb->is_user_buffer) {
             pipe_resource_reference(&vb->buffer.resource, NULL);
-            vb->is_user_buffer = true;
+            vb->is_user_buffer = user_ok;
          }
-         vb->buffer.user = dummy;
+         if (user_ok)
+            vb->buffer.user = dummy;
       }
    }
 
@@ -167,7 +174,7 @@ IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice,                                    
       struct pipe_vertex_buffer *vb = &pDevice->vertex_buffers[i];
 
       /* XXX this is odd... */
-      if (!vb->is_user_buffer && !vb->buffer.resource) {
+      if (user_ok && !vb->is_user_buffer && !vb->buffer.resource) {
          pDevice->vertex_strides[i] = 0;
          vb->buffer_offset = 0;
          vb->is_user_buffer = true;
