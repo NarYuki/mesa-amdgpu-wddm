@@ -355,11 +355,11 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
    static struct pipe_sampler_view * sampler_views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
    memset(sampler_views, 0, sizeof sampler_views);
    pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0,
-                           PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, sampler_views);
+                           DeviceSamplerViewSlots(pipe, MESA_SHADER_FRAGMENT), 0, sampler_views);
    pipe->set_sampler_views(pipe, MESA_SHADER_VERTEX, 0,
-                           PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, sampler_views);
+                           DeviceSamplerViewSlots(pipe, MESA_SHADER_VERTEX), 0, sampler_views);
    pipe->set_sampler_views(pipe, MESA_SHADER_GEOMETRY, 0,
-                           PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, sampler_views);
+                           DeviceSamplerViewSlots(pipe, MESA_SHADER_GEOMETRY), 0, sampler_views);
 
    pipe->destroy(pipe);
 }

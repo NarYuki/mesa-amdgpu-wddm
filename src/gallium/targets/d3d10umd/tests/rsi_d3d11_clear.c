@@ -217,6 +217,8 @@ main(void)
    STEP("release DXGI");
    IDXGIAdapter1_Release(adapter);
    IDXGIFactory1_Release(factory);
+   out("teardown: ok\n");
+   /* PASS needs both: the pixels and a clean teardown (an exception in it never reaches here). */
    out("rsid3d11: %s\n", bad ? "FAIL" : "PASS");
    return bad;
 }

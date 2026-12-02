@@ -249,7 +249,7 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
     * XXX: Now that the semantics are actually the same in gallium, should
     * probably think about not updating all always... It should just work.
     */
-   pipe->set_sampler_views(pipe, shader_type, 0, PIPE_MAX_SHADER_SAMPLER_VIEWS,
+   pipe->set_sampler_views(pipe, shader_type, 0, DeviceSamplerViewSlots(pipe, shader_type),
                            0, sampler_views);
 }
 

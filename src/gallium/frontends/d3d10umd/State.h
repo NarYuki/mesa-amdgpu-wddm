@@ -142,6 +142,17 @@ CastPipeDevice(DXGI_DDI_HDEVICE hDevice)
 }
 
 
+/* The number of sampler-view slots to pass to set_sampler_views: what the driver has, never
+ * PIPE_MAX_SHADER_SAMPLER_VIEWS blindly. radeonsi has 32 per stage and indexes its arrays with
+ * the slot, so 128 overflowed its descriptor storage (heap corruption at DestroyDevice). */
+static inline unsigned
+DeviceSamplerViewSlots(struct pipe_context *pipe, mesa_shader_stage stage)
+{
+   unsigned n = pipe->screen->shader_caps[stage].max_sampler_views;
+   return n && n < PIPE_MAX_SHADER_SAMPLER_VIEWS ? n : PIPE_MAX_SHADER_SAMPLER_VIEWS;
+}
+
+
 static inline void
 SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
 {
