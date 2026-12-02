@@ -334,8 +334,7 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context)
     * mean the GPU's page tables point somewhere else than the allocation. First 3 presents, then
     * every 300th. */
    static unsigned diag_count;
-   if ((diag_count < 3 || diag_count % 300 == 0) && device->KTCallbacks.pfnLock2Cb && device->KTCallbacks.pfnUnlock2Cb &&
-       src->wddmSurface && src->wddmPitch) {
+   if ((diag_count < 20 || diag_count % 300 == 0) && D3D10UmdTraceActive() && src->wddmSurface) {
       struct pipe_resource *t = src->wddmSurface;
       const unsigned cx = t->width0 / 2, cy = t->height0 / 2;
       uint32_t gpu = 0xdeadbeef, cpu = 0xdeadbeef;
@@ -349,7 +348,8 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context)
       }
       D3DDDICB_LOCK2 lock = {};
       lock.hAllocation = src->wddmAllocation;
-      HRESULT lhr = device->KTCallbacks.pfnLock2Cb(device->hDevice, &lock);
+      HRESULT lhr = device->KTCallbacks.pfnLock2Cb && src->wddmPitch
+                       ? device->KTCallbacks.pfnLock2Cb(device->hDevice, &lock) : E_NOTIMPL;
       if (SUCCEEDED(lhr) && lock.pData) {
          memcpy(&cpu, (const uint8_t *)lock.pData + (size_t)cy * src->wddmPitch + cx * 4, 4);
          D3DDDICB_UNLOCK2 un = {};

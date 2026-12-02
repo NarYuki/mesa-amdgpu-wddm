@@ -36,6 +36,8 @@
 #include "Shader.h"
 
 #include "Debug.h"
+#include "util/box.h"
+#include "util/format/u_format.h"
 
 #include "util/u_draw.h"
 #include "util/u_memory.h"
@@ -123,6 +125,38 @@ ResolveState(Device *pDevice)
 }
 
 
+/*
+ * Draw diagnostics (only with a D3D10UMD trace): for the first draws of the process, the bound
+ * colour target and its centre pixel after the draw, read back through the driver. For the black
+ * DWM desktop: do DWM's draws write anything into the surfaces it presents?
+ * (c) 2026 the ps4-uefi authors, MIT.
+ */
+static void
+DiagAfterDraw(Device *pDevice, const char *what, unsigned count)
+{
+   static unsigned draws;
+   if (!D3D10UmdTraceActive() || draws >= 40)
+      return;
+   draws++;
+   struct pipe_framebuffer_state *fb = &pDevice->fb;
+   struct pipe_resource *t = fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
+   uint32_t centre = 0xdeadbeef;
+   if (t && t->target == PIPE_TEXTURE_2D) {
+      struct pipe_box box;
+      u_box_2d(t->width0 / 2, t->height0 / 2, 1, 1, &box);
+      struct pipe_transfer *xfer = NULL;
+      const void *m = pDevice->pipe->texture_map(pDevice->pipe, t, fb->cbufs[0].level, PIPE_MAP_READ, &box, &xfer);
+      if (m) {
+         memcpy(&centre, m, 4);
+         pDevice->pipe->texture_unmap(pDevice->pipe, xfer);
+      }
+   }
+   DebugPrintf("diag: %s #%u count %u: cbufs %u rt0 %p %ux%u %s, zs %p, centre after %08x\n", what, draws, count,
+               fb->nr_cbufs, (void *)t, t ? t->width0 : 0, t ? t->height0 : 0,
+               t ? util_format_short_name(t->format) : "-", (void *)fb->zsbuf.texture, centre);
+}
+
+
 static struct pipe_resource *
 create_null_index_buffer(struct pipe_context *ctx, uint num_indices,
                          unsigned *restart_index, unsigned *index_size,
@@ -173,6 +207,7 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
                     pDevice->primitive,
                     StartVertexLocation,
                     VertexCount);
+   DiagAfterDraw(pDevice, "Draw", VertexCount);
 }
 
 
@@ -225,6 +260,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
    info.restart_index = restart_index;
 
    pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);
+   DiagAfterDraw(pDevice, "DrawIndexed", IndexCount);
 
    if (null_ib) {
       pipe_resource_reference(&null_ib, NULL);

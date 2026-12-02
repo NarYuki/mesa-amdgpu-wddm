@@ -26,6 +26,10 @@
  *            the runtime (DXGI desktop duplication of output 0, and GDI GetPixel of the screen
  *            DC). PASS needs magenta from duplication (or from GDI when duplication is not
  *            available). It also bumps the KMD's Ps4GpuPictureNow so the UART shows the scan-out.
+ *   dwmlike N  DWM's drawing state: constant buffers (VS transform, PS tint), an index buffer,
+ *            a 2-level texture filled with UpdateSubresource, scissor and premultiplied blend,
+ *            composed offscreen and then for N frames (default 120) through an exclusive-
+ *            fullscreen sequential swap chain (primaries + rotation); both read back.
  *   idx      the triangle with a dynamically indexed local array (indexable temp) in the VS
  * Usage: rsid3d11draw.exe [all | tri | quad | frames N | soak S | idx]
  * Session 0 (SSH): modes that present (all, frames, soak) re-run themselves in the interactive
@@ -222,10 +226,16 @@ static const char hlsl[] =
    "VO vs_vb(float2 p : POSITION) { VO o; o.pos = float4(p, 0.0, 1.0); o.uv = float2(0.0, 0.0); return o; }\n"
    "float4 ps_red(VO i) : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }\n"
    "Texture2D t : register(t0); SamplerState s : register(s0);\n"
-   "float4 ps_tex(VO i) : SV_Target { return t.Sample(s, i.uv); }\n";
+   "float4 ps_tex(VO i) : SV_Target { return t.Sample(s, i.uv); }\n"
+   "cbuffer CB : register(b0) { float4 so; float4 tint; };\n"
+   "struct VI { float2 p : POSITION; float2 uv : TEXCOORD0; };\n"
+   "VO vs_dwm(VI i) { VO o; o.pos = float4(i.p * so.xy + so.zw, 0.0, 1.0); o.uv = i.uv; return o; }\n"
+   "float4 ps_dwm(VO i) : SV_Target { return t.Sample(s, i.uv) * tint; }\n";
 
 static ID3D11VertexShader *vs_tri, *vs_quad, *vs_tri_idx, *vs_vb;
-static ID3DBlob *vs_vb_code;
+static ID3DBlob *vs_vb_code, *vs_dwm_code;
+static ID3D11VertexShader *vs_dwm;
+static ID3D11PixelShader *ps_dwm;
 static int want_idx;
 static ID3D11PixelShader *ps_red, *ps_tex;
 
@@ -267,6 +277,12 @@ create_shaders(void)
    MAKE(VertexShader, "vs_tri", "vs_4_0", &vs_tri);
    MAKE(VertexShader, "vs_quad", "vs_4_0", &vs_quad);
    MAKE(PixelShader, "ps_red", "ps_4_0", &ps_red);
+   STEP("compile vs_dwm/ps_dwm");
+   if (compile(fn, "vs_dwm", "vs_4_0", &vs_dwm_code))
+      return 1;
+   TRY("CreateVertexShader vs_dwm", ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(vs_dwm_code),
+                                                                    ID3D10Blob_GetBufferSize(vs_dwm_code), NULL, &vs_dwm));
+   MAKE(PixelShader, "ps_dwm", "ps_4_0", &ps_dwm);
    STEP("compile vs_vb");
    if (compile(fn, "vs_vb", "vs_4_0", &vs_vb_code))
       return 1;
@@ -446,6 +462,223 @@ test_vb(void)
    ID3D11Buffer_Release(vb);
    f |= test_tri();
    out("vb: %s\n", f ? "FAIL" : "ok");
+   return f;
+}
+
+static int close_to(unsigned a, unsigned b);
+static int device_ok(const char *where, HRESULT present_hr);
+
+/* ---- DWM-like state: constant buffers, index buffer, mipped texture updated with
+ * UpdateSubresource, scissor, premultiplied blend; offscreen and through a rotating
+ * fullscreen swap chain ---- */
+
+struct DwmState {
+   ID3D11Buffer *vb, *ib, *cb;
+   ID3D11InputLayout *il;
+   ID3D11Texture2D *tex;
+   ID3D11ShaderResourceView *srv;
+   ID3D11SamplerState *smp;
+   ID3D11BlendState *blend;
+   ID3D11RasterizerState *rs;
+};
+
+static int
+dwm_state(struct DwmState *d)
+{
+   const float verts[16] = {-1, -1, 0, 1, -1, 1, 0, 0, 1, 1, 1, 0, 1, -1, 1, 1};
+   const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+   const float cbdata[8] = {1, 1, 0, 0, 1, 1, 1, 1};
+   D3D11_BUFFER_DESC bd = {.ByteWidth = sizeof verts, .Usage = D3D11_USAGE_IMMUTABLE, .BindFlags = D3D11_BIND_VERTEX_BUFFER};
+   D3D11_SUBRESOURCE_DATA init = {verts, 0, 0};
+   TRY("dwmlike: vb", ID3D11Device_CreateBuffer(dev, &bd, &init, &d->vb));
+   bd.ByteWidth = sizeof idx;
+   bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+   init.pSysMem = idx;
+   TRY("dwmlike: ib", ID3D11Device_CreateBuffer(dev, &bd, &init, &d->ib));
+   bd.ByteWidth = sizeof cbdata;
+   bd.Usage = D3D11_USAGE_DEFAULT;
+   bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+   TRY("dwmlike: cb", ID3D11Device_CreateBuffer(dev, &bd, NULL, &d->cb));
+   ID3D11DeviceContext_UpdateSubresource(imm, (ID3D11Resource *)d->cb, 0, NULL, cbdata, 0, 0);
+   D3D11_INPUT_ELEMENT_DESC el[2] = {
+      {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+      {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+   };
+   TRY("dwmlike: layout", ID3D11Device_CreateInputLayout(dev, el, 2, ID3D10Blob_GetBufferPointer(vs_dwm_code),
+                                                         ID3D10Blob_GetBufferSize(vs_dwm_code), &d->il));
+   D3D11_TEXTURE2D_DESC td = {
+      .Width = 64, .Height = 64, .MipLevels = 2, .ArraySize = 1, .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+      .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+   };
+   TRY("dwmlike: texture", ID3D11Device_CreateTexture2D(dev, &td, NULL, &d->tex));
+   static uint32_t texels[64 * 64];
+   for (unsigned y = 0; y < 64; y++)
+      for (unsigned x = 0; x < 64; x++)
+         texels[y * 64 + x] = x < 32 ? 0xffff0000u /* BGRA red */ : 0xff00ff00u /* green */;
+   ID3D11DeviceContext_UpdateSubresource(imm, (ID3D11Resource *)d->tex, 0, NULL, texels, 64 * 4, 0);
+   TRY("dwmlike: SRV", ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)d->tex, NULL, &d->srv));
+   D3D11_SAMPLER_DESC sd = {
+      .Filter = D3D11_FILTER_MIN_MAG_MIP_POINT, .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
+      .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+      .ComparisonFunc = D3D11_COMPARISON_NEVER, .MaxLOD = 0,
+   };
+   TRY("dwmlike: sampler", ID3D11Device_CreateSamplerState(dev, &sd, &d->smp));
+   D3D11_BLEND_DESC bl = {0};
+   bl.RenderTarget[0].BlendEnable = TRUE;
+   bl.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+   bl.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+   bl.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+   bl.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+   bl.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+   bl.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+   bl.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+   TRY("dwmlike: blend", ID3D11Device_CreateBlendState(dev, &bl, &d->blend));
+   D3D11_RASTERIZER_DESC rd = {.FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE, .DepthClipEnable = TRUE,
+                               .ScissorEnable = TRUE};
+   TRY("dwmlike: rasterizer", ID3D11Device_CreateRasterizerState(dev, &rd, &d->rs));
+   return 0;
+}
+
+/* Composes the quad into v (w x h): clear black, scissor to the left 3/4. */
+static void
+dwm_draw(struct DwmState *d, ID3D11RenderTargetView *v, unsigned w, unsigned h)
+{
+   const float black[4] = {0, 0, 0, 1};
+   UINT stride = 16, offset = 0;
+   D3D11_RECT sc = {0, 0, (LONG)(w * 3 / 4), (LONG)h};
+   bind_target(v, w, h);
+   ID3D11DeviceContext_ClearRenderTargetView(imm, v, black);
+   ID3D11DeviceContext_RSSetState(imm, d->rs);
+   ID3D11DeviceContext_RSSetScissorRects(imm, 1, &sc);
+   ID3D11DeviceContext_OMSetBlendState(imm, d->blend, NULL, 0xffffffff);
+   ID3D11DeviceContext_IASetInputLayout(imm, d->il);
+   ID3D11DeviceContext_IASetVertexBuffers(imm, 0, 1, &d->vb, &stride, &offset);
+   ID3D11DeviceContext_IASetIndexBuffer(imm, d->ib, DXGI_FORMAT_R16_UINT, 0);
+   ID3D11DeviceContext_VSSetShader(imm, vs_dwm, NULL, 0);
+   ID3D11DeviceContext_VSSetConstantBuffers(imm, 0, 1, &d->cb);
+   ID3D11DeviceContext_PSSetShader(imm, ps_dwm, NULL, 0);
+   ID3D11DeviceContext_PSSetConstantBuffers(imm, 0, 1, &d->cb);
+   ID3D11DeviceContext_PSSetShaderResources(imm, 0, 1, &d->srv);
+   ID3D11DeviceContext_PSSetSamplers(imm, 0, 1, &d->smp);
+   ID3D11DeviceContext_DrawIndexed(imm, 6, 0, 0);
+}
+
+static void
+dwm_unbind(void)
+{
+   ID3D11Buffer *nb = NULL;
+   ID3D11ShaderResourceView *ns = NULL;
+   UINT z = 0;
+   ID3D11DeviceContext_IASetVertexBuffers(imm, 0, 1, &nb, &z, &z);
+   ID3D11DeviceContext_IASetIndexBuffer(imm, NULL, DXGI_FORMAT_R16_UINT, 0);
+   ID3D11DeviceContext_IASetInputLayout(imm, NULL);
+   ID3D11DeviceContext_PSSetShaderResources(imm, 0, 1, &ns);
+   ID3D11DeviceContext_OMSetBlendState(imm, NULL, NULL, 0xffffffff);
+   ID3D11DeviceContext_RSSetState(imm, NULL);
+}
+
+/* Expects in a BGRA or RGBA 32-bit image: red at 1/4 width, green at 0.6, black at 0.9 (scissored). */
+static int
+dwm_expect(const uint8_t *img, unsigned pitch, unsigned w, unsigned h, int bgra, const char *what)
+{
+   const unsigned xs[3] = {w / 4, w * 6 / 10, w * 9 / 10};
+   const unsigned want[3][3] = {{0xff, 0, 0}, {0, 0xff, 0}, {0, 0, 0}}; /* R G B */
+   int f = 0;
+   for (unsigned i = 0; i < 3; i++) {
+      const uint8_t *p = img + (size_t)(h / 2) * pitch + xs[i] * 4;
+      unsigned r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
+      if (!close_to(r, want[i][0]) || !close_to(g, want[i][1]) || !close_to(b, want[i][2])) {
+         out("FAIL %s: x=%u R%02x G%02x B%02x, expected R%02x G%02x B%02x\n", what, xs[i], r, g, b, want[i][0],
+             want[i][1], want[i][2]);
+         f = 1;
+      }
+   }
+   return f;
+}
+
+static int
+test_dwmlike(unsigned frames)
+{
+   struct DwmState d = {0};
+   uint32_t px[64 * 64];
+   if (dwm_state(&d))
+      return 1;
+   STEP("dwmlike: offscreen");
+   dwm_draw(&d, rtv, 64, 64);
+   if (readback(px))
+      return 1;
+   int f = dwm_expect((const uint8_t *)px, 64 * 4, 64, 64, 0, "dwmlike offscreen");
+
+   /* The same through an exclusive-fullscreen sequential swap chain (primaries + rotation):
+    * after each Present the new back buffer is the previous frame (sequential), so it must hold
+    * the composed picture too. */
+   STEP("dwmlike: fullscreen window");
+   WNDCLASSW wc = {.lpfnWndProc = DefWindowProcW, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"rsidwml"};
+   RegisterClassW(&wc);
+   HWND hwnd = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"dwmlike", WS_POPUP | WS_VISIBLE, 0, 0, 640, 480,
+                               NULL, NULL, wc.hInstance, NULL);
+   DXGI_SWAP_CHAIN_DESC1 sd = {
+      .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+      .BufferCount = 2, .SwapEffect = DXGI_SWAP_EFFECT_SEQUENTIAL,
+   };
+   IDXGISwapChain1 *fs;
+   TRY("dwmlike: swapchain", IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)dev, hwnd, &sd, NULL, NULL, &fs));
+   HRESULT hr = IDXGISwapChain1_SetFullscreenState(fs, TRUE, NULL);
+   if (SUCCEEDED(hr))
+      IDXGISwapChain1_ResizeBuffers(fs, 0, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
+   DXGI_SWAP_CHAIN_DESC1 got;
+   IDXGISwapChain1_GetDesc1(fs, &got);
+   out("dwmlike: swap chain %ux%u %s\n", got.Width, got.Height, SUCCEEDED(hr) ? "exclusive fullscreen" : "windowed");
+   for (unsigned n = 0; n < frames && !f; n++) {
+      ID3D11Texture2D *bb;
+      ID3D11RenderTargetView *v;
+      if (FAILED(IDXGISwapChain1_GetBuffer(fs, 0, &IID_ID3D11Texture2D, (void **)&bb)) ||
+          FAILED(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)bb, NULL, &v))) {
+         f = 1;
+         break;
+      }
+      if (n == frames - 1) {
+         /* The back buffer now holds the previous frame (sequential): check it. */
+         D3D11_TEXTURE2D_DESC td;
+         ID3D11Texture2D *st;
+         ID3D11Texture2D_GetDesc(bb, &td);
+         td.Usage = D3D11_USAGE_STAGING;
+         td.BindFlags = 0;
+         td.MiscFlags = 0;
+         td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+         if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &td, NULL, &st))) {
+            D3D11_MAPPED_SUBRESOURCE m;
+            ID3D11DeviceContext_CopyResource(imm, (ID3D11Resource *)st, (ID3D11Resource *)bb);
+            if (SUCCEEDED(ID3D11DeviceContext_Map(imm, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) {
+               f |= dwm_expect((const uint8_t *)m.pData, m.RowPitch, td.Width, td.Height, 1,
+                               "dwmlike rotated back buffer");
+               ID3D11DeviceContext_Unmap(imm, (ID3D11Resource *)st, 0);
+            }
+            ID3D11Texture2D_Release(st);
+         }
+      }
+      dwm_draw(&d, v, got.Width, got.Height);
+      ID3D11RenderTargetView_Release(v);
+      ID3D11Texture2D_Release(bb);
+      hr = IDXGISwapChain1_Present(fs, 1, 0);
+      PROGRESS();
+      if (FAILED(hr) && !device_ok("dwmlike Present", hr))
+         f = 1;
+   }
+   dwm_unbind();
+   IDXGISwapChain1_SetFullscreenState(fs, FALSE, NULL);
+   IDXGISwapChain1_Release(fs);
+   DestroyWindow(hwnd);
+   ID3D11ShaderResourceView_Release(d.srv);
+   ID3D11Texture2D_Release(d.tex);
+   ID3D11SamplerState_Release(d.smp);
+   ID3D11BlendState_Release(d.blend);
+   ID3D11RasterizerState_Release(d.rs);
+   ID3D11InputLayout_Release(d.il);
+   ID3D11Buffer_Release(d.vb);
+   ID3D11Buffer_Release(d.ib);
+   ID3D11Buffer_Release(d.cb);
+   out("dwmlike: %s\n", f ? "FAIL" : "ok");
    return f;
 }
 
@@ -1107,7 +1340,8 @@ main(int argc, char **argv)
    DWORD session = 0;
    ProcessIdToSessionId(GetCurrentProcessId(), &session);
    if (session == 0 && !child && (all || !strcmp(mode, "frames") || !strcmp(mode, "soak") || !strcmp(mode, "dwm") ||
-                                     !strcmp(mode, "fullscreen") || !strcmp(mode, "screen"))) {
+                                     !strcmp(mode, "fullscreen") || !strcmp(mode, "screen") ||
+                                     !strcmp(mode, "dwmlike"))) {
       unsigned budget = 120 + (!strcmp(mode, "soak") ? (arg ? arg : 60) : 0) + (all ? 60 : 0) +
                         (!strcmp(mode, "frames") ? (arg ? arg : 2000) / 10 : (all ? 200 : 0));
       return relay_to_console(argc, argv, budget);
@@ -1145,6 +1379,8 @@ main(int argc, char **argv)
       fails += test_vb();
    if (all || !strcmp(mode, "share"))
       fails += test_share();
+   if (!strcmp(mode, "dwmlike"))
+      fails += test_dwmlike(arg ? arg : 120);
    if (!strcmp(mode, "screen"))
       fails += test_screen();
    if (!strcmp(mode, "fullscreen"))

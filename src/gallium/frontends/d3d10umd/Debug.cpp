@@ -98,6 +98,13 @@ D3D10UmdTraceWrite(const char *text)
    LeaveCriticalSection(&trace_lock);
 }
 
+bool
+D3D10UmdTraceActive(void)
+{
+   InitOnceExecuteOnce(&trace_once, TraceInit, NULL, NULL);
+   return trace_file != NULL;
+}
+
 void
 D3D10UmdTraceEntry(const char *function)
 {
