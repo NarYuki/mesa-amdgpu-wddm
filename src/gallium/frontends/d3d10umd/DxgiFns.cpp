@@ -148,7 +148,7 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
 #ifdef D3D10UMD_HW_SCREEN
    if (!screen->flush_frontbuffer && pSrcResource && pSrcResource->resource && WddmSurfacesEnabled(device)) {
       HRESULT hr = WddmPresent(device, pSrcResource, CastResource(pPresentData->hDstResource),
-                               pPresentData->pDXGIContext);
+                               pPresentData->pDXGIContext, pPresentData->Flags.Value);
       if (SUCCEEDED(hr) || hr == DXGI_ERROR_DEVICE_HUNG)
          return hr;
       static bool logged;

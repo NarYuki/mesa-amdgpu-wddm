@@ -19,4 +19,4 @@ HRESULT WddmCreateSurface(Device *device, Resource *res, const struct pipe_resou
                           bool shared, UINT vidpn);
 HRESULT WddmOpenSurface(Device *device, Resource *res, const D3D10DDIARG_OPENRESOURCE *open);
 void WddmReleaseSurface(Device *device, Resource *res);
-HRESULT WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context);
+HRESULT WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context, UINT flags);

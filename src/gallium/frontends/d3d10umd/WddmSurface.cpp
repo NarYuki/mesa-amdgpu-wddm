@@ -286,7 +286,7 @@ WddmReleaseSurface(Device *device, Resource *res)
 }
 
 HRESULT
-WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context)
+WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context, UINT flags)
 {
    struct pipe_context *pipe = device->pipe;
    struct pipe_resource *s = src->resource;
@@ -327,13 +327,33 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context)
    pipe->screen->fence_reference(pipe->screen, &fence, NULL);
    device->stats.presentCopyTicks += os_time_get_nano() - t0;
    device->sharedDirty = FALSE; /* everything submitted so far is finished */
-   if (++device->stats.presents % 300 == 0) {
-      const double n = 300.0;
-      DebugPrintf("perf: last 300 presents: per frame %.1f draws, %.1f flushes (%.2f waited), cb0 %.1f memcpy / %.1f gpu "
+   static int64_t perf_last;
+   const int64_t perf_now = os_time_get_nano();
+   if (!perf_last)
+      perf_last = perf_now;
+   if (++device->stats.presents % 60 == 0 || perf_now - perf_last > 10ll * 1000 * 1000 * 1000) {
+      const double n = (double)(device->stats.presents % 60 ? device->stats.presents % 60 : 60);
+      perf_last = perf_now;
+      DebugPrintf("perf: last %.0f presents: per frame %.1f draws, %.1f flushes (%.2f waited), cb0 %.1f memcpy / %.1f gpu "
                   "copies, %.2f ms waiting in Flush, %.2f ms present blit+wait\n",
-                  device->stats.draws / n, device->stats.flushes / n, device->stats.flushWaits / n,
+                  n, device->stats.draws / n, device->stats.flushes / n, device->stats.flushWaits / n,
                   device->stats.cb0Uploads / n, device->stats.cb0GpuCopies / n, device->stats.waitTicks / n / 1e6,
                   device->stats.presentCopyTicks / n / 1e6);
+      /* What this device sees in the shared surfaces it opened (DWM: the apps' buffers). */
+      for (unsigned k = 0; k < device->numSharedTextures && k < 8; k++) {
+         struct pipe_resource *t = device->sharedTextures[k];
+         struct pipe_box b;
+         u_box_2d(t->width0 / 2, t->height0 / 2, 1, 1, &b);
+         struct pipe_transfer *x = NULL;
+         uint32_t c = 0xdeadbeef;
+         const void *m = pipe->texture_map(pipe, t, 0, PIPE_MAP_READ, &b, &x);
+         if (m) {
+            memcpy(&c, m, 4);
+            pipe->texture_unmap(pipe, x);
+         }
+         DebugPrintf("perf: shared surface %u: %ux%u %s centre %08x\n", k, t->width0, t->height0,
+                     util_format_short_name(t->format), c);
+      }
       const UINT64 presents = device->stats.presents;
       memset(&device->stats, 0, sizeof device->stats);
       device->stats.presents = presents;
@@ -393,9 +413,9 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context)
    HRESULT hr = device->pDXGIBaseCallbacks->pfnPresentCb(device->hDevice, &p);
    /* One line per present in the D3D10UMD trace: which allocation went to the KMD, whether it is
     * the resource's own storage (primary/shared) or its copy, and the format/size. */
-   DebugPrintf("wddm-surface: present src alloc %x va %llx (%s, %ux%u fmt %s) dst alloc %x: %08lx\n",
-               src->wddmAllocation, (unsigned long long)src->wddmVa,
-               src->wddmSurface == src->resource ? "own storage" : "copy", s->width0, s->height0,
-               util_format_short_name(s->format), p.hDstAllocation, hr);
+   DebugPrintf("wddm-surface: present flags %x src alloc %x va %llx (%s%s, %ux%u fmt %s) dst alloc %x: %08lx\n",
+               flags, src->wddmAllocation, (unsigned long long)src->wddmVa,
+               src->wddmSurface == src->resource ? "own storage" : "copy", src->wddmShared ? ", shared" : "",
+               s->width0, s->height0, util_format_short_name(s->format), p.hDstAllocation, hr);
    return hr;
 }
