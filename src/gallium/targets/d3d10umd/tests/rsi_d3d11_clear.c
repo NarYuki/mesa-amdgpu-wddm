@@ -13,6 +13,7 @@
 #define INITGUID
 #include <windows.h>
 #include <d3d11.h>
+#include <psapi.h>
 #include <dxgi1_2.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -87,6 +88,32 @@ main(void)
    TRY("D3D11CreateDevice", D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, levels,
                                               3, D3D11_SDK_VERSION, &dev, &got, &imm));
    out("device: feature level 0x%x\n", (unsigned)got);
+
+   /* Which D3D UMD the runtime (through bc250d3d_router.dll) loaded into this process. */
+   {
+      HMODULE mods[1024];
+      DWORD need = 0;
+      int radeonsi = 0;
+      if (EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &need)) {
+         for (DWORD i = 0; i < need / sizeof(HMODULE) && i < 1024; i++) {
+            wchar_t path[MAX_PATH];
+            if (!GetModuleFileNameW(mods[i], path, MAX_PATH))
+               continue;
+            const wchar_t *base = wcsrchr(path, L'\\');
+            base = base ? base + 1 : path;
+            if (!_wcsnicmp(base, L"bc250d3d", 8) || !_wcsicmp(base, L"ps4gpuumd.dll")) {
+               out("umd module: %ls\n", path);
+               if (!_wcsicmp(base, L"bc250d3d_radeonsi.dll"))
+                  radeonsi = 1;
+            }
+         }
+      }
+      if (!radeonsi) {
+         out("FAIL bc250d3d_radeonsi.dll is not loaded (router routed this process elsewhere; see C:\\ps4gpu-route)\n"
+             "rsid3d11: FAIL\n");
+         return 1;
+      }
+   }
 
    D3D11_TEXTURE2D_DESC td = {
       .Width = 64, .Height = 64, .MipLevels = 1, .ArraySize = 1,

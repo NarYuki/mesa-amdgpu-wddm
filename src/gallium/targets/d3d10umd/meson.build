@@ -61,7 +61,7 @@ if with_radeonsi_wddm
   executable(
     'rsid3d11',
     files('tests/rsi_d3d11_clear.c'),
-    link_args : ['d3d11.lib', 'dxgi.lib', 'dxguid.lib'],
+    link_args : ['d3d11.lib', 'dxgi.lib', 'dxguid.lib', 'psapi.lib'],
     build_by_default : false,
   )
 endif
