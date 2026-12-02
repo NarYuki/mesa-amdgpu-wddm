@@ -218,6 +218,25 @@ _GetGammaCaps( DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *GetCaps )
 HRESULT APIENTRY
 _SetDisplayMode( DXGI_DDI_ARG_SETDISPLAYMODE *SetDisplayMode )
 {
+#ifdef D3D10UMD_HW_SCREEN
+   /* Scan out a primary: its runtime-owned allocation goes to pfnSetDisplayModeCb, as the CPU UMD
+    * does (WddmSurface.cpp made it at CreateResource). (c) 2026 the ps4-uefi authors, MIT. */
+   LOG_ENTRYPOINT();
+   Device *device = CastDevice(SetDisplayMode->hDevice);
+   Resource *res = CastResource(SetDisplayMode->hResource);
+   if (res && WddmSurfacesEnabled(device) && device->KTCallbacks.pfnSetDisplayModeCb) {
+      if (!res->wddmAllocation && res->resource) {
+         HRESULT hr = WddmCreateSurface(device, res, res->resource, true, false, 0);
+         if (FAILED(hr))
+            return hr;
+      }
+      D3DDDICB_SETDISPLAYMODE mode = {};
+      mode.hPrimaryAllocation = res->wddmAllocation;
+      HRESULT hr = device->KTCallbacks.pfnSetDisplayModeCb(device->hDevice, &mode);
+      DebugPrintf("_SetDisplayMode: alloc %x: %08lx\n", res->wddmAllocation, hr);
+      return hr;
+   }
+#endif
    LOG_UNSUPPORTED_ENTRYPOINT();
 
    return S_OK;

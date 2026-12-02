@@ -10,6 +10,10 @@
  *   soak S   the same for S seconds, fps every 10 s, device-removed checked every frame
  *   share    DWM-style redirection: a MISC_SHARED texture cleared on this device, opened by a second
  *            device (OpenSharedResource), read back there
+ *   dwm N    DWM-style composition across processes: a producer process renders a triangle into a
+ *            MISC_SHARED surface and passes its handle; this process opens it, composes it with
+ *            a textured quad into a flip-model swapchain for N frames (default 600) and checks the
+ *            composed pixels offscreen. Runs in the console session (relayed from session 0).
  *   idx      the triangle with a dynamically indexed local array (indexable temp) in the VS
  * Usage: rsid3d11draw.exe [all | tri | quad | frames N | soak S | idx]
  * Session 0 (SSH): modes that present (all, frames, soak) re-run themselves in the interactive
@@ -443,10 +447,157 @@ test_share(void)
    return f;
 }
 
-/* ---- swapchain loop ---- */
+/* ---- DWM-style composition (two processes) ---- */
 
+/* The producer: render once into a shared surface, publish the handle in a named file mapping,
+ * stay alive until the consumer signals the done event (a shared surface dies with its last user). */
+static int
+dwm_producer(void)
+{
+   D3D11_TEXTURE2D_DESC td = {
+      .Width = 256, .Height = 256, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+      .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
+      .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, .MiscFlags = D3D11_RESOURCE_MISC_SHARED,
+   };
+   ID3D11Texture2D *tex;
+   ID3D11RenderTargetView *v;
+   IDXGIResource *dr;
+   HANDLE h = NULL;
+   TRY("producer: shared surface", ID3D11Device_CreateTexture2D(dev, &td, NULL, &tex));
+   TRY("producer: RTV", ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)tex, NULL, &v));
+   STEP("producer: render + flush");
+   draw_tri(v, 256, 256, clear_blue);
+   ID3D11DeviceContext_Flush(imm);
+   TRY("producer: handle", ID3D11Texture2D_QueryInterface(tex, &IID_IDXGIResource, (void **)&dr));
+   TRY("producer: handle", IDXGIResource_GetSharedHandle(dr, &h));
+   HANDLE map = OpenFileMappingA(FILE_MAP_WRITE, FALSE, "Local\\rsid3d11draw-dwm");
+   HANDLE done = OpenEventA(SYNCHRONIZE, FALSE, "Local\\rsid3d11draw-dwm-done");
+   uint64_t *slot = map ? (uint64_t *)MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 8) : NULL;
+   if (!slot || !done) {
+      out("FAIL producer: no rendezvous with the consumer\n");
+      return 1;
+   }
+   *slot = (uint64_t)(uintptr_t)h;
+   out("producer: published handle %p\n", h);
+   for (unsigned i = 0; i < 600 && WaitForSingleObject(done, 1000) == WAIT_TIMEOUT; i++)
+      PROGRESS(); /* the consumer owns the time budget; keep the watchdog quiet */
+   ID3D11RenderTargetView_Release(v);
+   IDXGIResource_Release(dr);
+   ID3D11Texture2D_Release(tex);
+   return 0;
+}
+
+static int run_frames(unsigned count, unsigned seconds);
+static int device_ok(const char *where, HRESULT present_hr);
+static int create_swapchain(void);
 static IDXGISwapChain1 *swap;
 static ID3D11RenderTargetView *bb_rtv;
+
+static int
+test_dwm(unsigned frames)
+{
+   char exe[MAX_PATH], cmd[MAX_PATH + 64];
+   GetModuleFileNameA(NULL, exe, MAX_PATH);
+   HANDLE map = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 8, "Local\\rsid3d11draw-dwm");
+   HANDLE done = CreateEventA(NULL, TRUE, FALSE, "Local\\rsid3d11draw-dwm-done");
+   volatile uint64_t *slot = map ? (volatile uint64_t *)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 8) : NULL;
+   if (!slot || !done) {
+      out("FAIL dwm: rendezvous objects\n");
+      return 1;
+   }
+   *slot = 0;
+   snprintf(cmd, sizeof cmd, "\"%s\" dwm-producer", exe);
+   STARTUPINFOA si = {.cb = sizeof si};
+   PROCESS_INFORMATION pi;
+   STEP("dwm: start the producer process");
+   if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+      out("FAIL dwm: CreateProcess %lu\n", GetLastError());
+      return 1;
+   }
+   ULONGLONG end = GetTickCount64() + 15000;
+   while (!*slot && GetTickCount64() < end) {
+      if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0)
+         break;
+      PROGRESS();
+   }
+   if (!*slot) {
+      out("FAIL dwm: the producer published no handle (see rsid3d11draw-producer.txt)\n");
+      TerminateProcess(pi.hProcess, 1);
+      return 1;
+   }
+   HANDLE h = (HANDLE)(uintptr_t)*slot;
+   ID3D11Texture2D *opened;
+   ID3D11ShaderResourceView *srv;
+   ID3D11SamplerState *smp;
+   D3D11_SAMPLER_DESC sd = {
+      .Filter = D3D11_FILTER_MIN_MAG_MIP_POINT, .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
+      .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+      .ComparisonFunc = D3D11_COMPARISON_NEVER, .MaxLOD = D3D11_FLOAT32_MAX,
+   };
+   int f = 0;
+   STEP("dwm: open the producer's surface");
+   HRESULT hr = ID3D11Device_OpenSharedResource(dev, h, &IID_ID3D11Texture2D, (void **)&opened);
+   if (FAILED(hr)) {
+      out("FAIL dwm: OpenSharedResource 0x%08lx\n", (unsigned long)hr);
+      f = 1;
+      goto out_proc;
+   }
+   if (FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)opened, NULL, &srv)) ||
+       FAILED(ID3D11Device_CreateSamplerState(dev, &sd, &smp))) {
+      out("FAIL dwm: SRV/sampler\n");
+      f = 1;
+      goto out_proc;
+   }
+   if (!swap && create_swapchain()) {
+      f = 1;
+      goto out_proc;
+   }
+   STEP("dwm: compose");
+   for (unsigned n = 0; n < frames; n++) {
+      ID3D11RenderTargetView *target = (n == frames - 1) ? rtv : bb_rtv;
+      unsigned wh = target == rtv ? 64 : 256;
+      bind_target(target, wh, wh);
+      ID3D11DeviceContext_ClearRenderTargetView(imm, target, clear_blue);
+      ID3D11DeviceContext_VSSetShader(imm, vs_quad, NULL, 0);
+      ID3D11DeviceContext_PSSetShader(imm, ps_tex, NULL, 0);
+      ID3D11DeviceContext_PSSetShaderResources(imm, 0, 1, &srv);
+      ID3D11DeviceContext_PSSetSamplers(imm, 0, 1, &smp);
+      ID3D11DeviceContext_Draw(imm, 6, 0);
+      if (target == bb_rtv) {
+         hr = IDXGISwapChain1_Present(swap, 0, 0);
+         PROGRESS();
+         if (FAILED(hr) && !device_ok("dwm Present", hr)) {
+            f = 1;
+            break;
+         }
+      }
+   }
+   if (!f) {
+      uint32_t px[64 * 64];
+      f = readback(px) || expect(px, 32, 32, 0xff0000ff, "dwm composed (producer's triangle)") ||
+          expect(px, 1, 1, 0xffff0000, "dwm composed (producer's clear)");
+   }
+   {
+      ID3D11ShaderResourceView *none = NULL;
+      ID3D11DeviceContext_PSSetShaderResources(imm, 0, 1, &none);
+      ID3D11ShaderResourceView_Release(srv);
+      ID3D11SamplerState_Release(smp);
+      ID3D11Texture2D_Release(opened);
+   }
+out_proc:
+   SetEvent(done);
+   WaitForSingleObject(pi.hProcess, 10000);
+   DWORD code = 1;
+   GetExitCodeProcess(pi.hProcess, &code);
+   if (code)
+      out("dwm: producer exit code %lu\n", code), f = 1;
+   CloseHandle(pi.hProcess);
+   CloseHandle(pi.hThread);
+   out("dwm: %s (%u frames)\n", f ? "FAIL" : "ok", frames);
+   return f;
+}
+
+/* ---- swapchain loop ---- */
 
 static int
 create_swapchain(void)
@@ -647,10 +798,16 @@ main(int argc, char **argv)
    int all = !strcmp(mode, "all"), fails = 0;
    int child = !strcmp(argv[argc - 1], "--child");
 
+   const int producer = !strcmp(mode, "dwm-producer");
    log_path_init();
+   if (producer) {
+      char *dot = strrchr(g_log_path, '.');
+      if (dot)
+         strcpy(dot, "-producer.txt");
+   }
    DWORD session = 0;
    ProcessIdToSessionId(GetCurrentProcessId(), &session);
-   if (session == 0 && !child && (all || !strcmp(mode, "frames") || !strcmp(mode, "soak"))) {
+   if (session == 0 && !child && (all || !strcmp(mode, "frames") || !strcmp(mode, "soak") || !strcmp(mode, "dwm"))) {
       unsigned budget = 120 + (!strcmp(mode, "soak") ? (arg ? arg : 60) : 0) + (all ? 60 : 0) +
                         (!strcmp(mode, "frames") ? (arg ? arg : 2000) / 10 : (all ? 200 : 0));
       return relay_to_console(argc, argv, budget);
@@ -667,6 +824,11 @@ main(int argc, char **argv)
       out("rsid3d11draw: FAIL\n");
       return 1;
    }
+   if (producer) {
+      int r = dwm_producer();
+      out("rsid3d11draw: %s\n", r ? "FAIL" : "PASS");
+      return r;
+   }
    if (all || !strcmp(mode, "tri"))
       fails += test_tri();
    if (want_idx) {
@@ -681,8 +843,10 @@ main(int argc, char **argv)
       fails += test_quad();
    if (all || !strcmp(mode, "share"))
       fails += test_share();
+   if (all || !strcmp(mode, "dwm"))
+      fails += test_dwm(arg && !all ? arg : 600);
    if (all || !strcmp(mode, "frames") || !strcmp(mode, "soak")) {
-      if (create_swapchain()) {
+      if (!swap && create_swapchain()) {
          out("rsid3d11draw: FAIL\n");
          return 1;
       }

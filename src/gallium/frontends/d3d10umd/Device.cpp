@@ -429,6 +429,22 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
 
+#ifdef D3D10UMD_HW_SCREEN
+   /* Hardware screens render on the winsys's own context, which the runtime's synchronization
+    * objects (keyed mutexes, shared-surface fences, DWM's composition) cannot see. A runtime
+    * signal follows a Flush, so make Flush complete the GPU work it submits (bounded at 2 s):
+    * another process that the runtime lets read a shared surface then reads finished pixels.
+    * (c) 2026 the ps4-uefi authors, MIT. */
+   if (!pipe->screen->flush_frontbuffer) {
+      struct pipe_fence_handle *fence = NULL;
+      pipe->flush(pipe, &fence, 0);
+      if (fence) {
+         pipe->screen->fence_finish(pipe->screen, NULL, fence, 2000ull * 1000 * 1000);
+         pipe->screen->fence_reference(pipe->screen, &fence, NULL);
+      }
+      return;
+   }
+#endif
    pipe->flush(pipe, NULL, 0);
 }
 
