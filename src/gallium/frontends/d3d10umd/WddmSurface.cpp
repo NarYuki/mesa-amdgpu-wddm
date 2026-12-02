@@ -333,5 +333,12 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context)
    p.hDstAllocation = dst ? dst->wddmAllocation : 0;
    p.hContext = device->hContext;
    p.pDXGIContext = dxgi_context;
-   return device->pDXGIBaseCallbacks->pfnPresentCb(device->hDevice, &p);
+   HRESULT hr = device->pDXGIBaseCallbacks->pfnPresentCb(device->hDevice, &p);
+   /* One line per present in the D3D10UMD trace: which allocation went to the KMD, whether it is
+    * the resource's own storage (primary/shared) or its copy, and the format/size. */
+   DebugPrintf("wddm-surface: present src alloc %x va %llx (%s, %ux%u fmt %s) dst alloc %x: %08lx\n",
+               src->wddmAllocation, (unsigned long long)src->wddmVa,
+               src->wddmSurface == src->resource ? "own storage" : "copy", s->width0, s->height0,
+               util_format_short_name(s->format), p.hDstAllocation, hr);
+   return hr;
 }

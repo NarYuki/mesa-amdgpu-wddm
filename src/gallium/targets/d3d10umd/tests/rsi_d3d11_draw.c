@@ -21,6 +21,11 @@
  *            full-screen colour plus a triangle, both cycling every 30 frames. The TV and
  *            the KMD's picture dump (Ps4GpuPictureDump, hwtest.py PICTURE) show whether the
  *            presented primary reached the scan-out: >2 colours = PASS there.
+ *   screen   the gate for "does what we present reach the screen": a topmost full-screen window
+ *            presents solid magenta through a flip swapchain, then the screen is read back through
+ *            the runtime (DXGI desktop duplication of output 0, and GDI GetPixel of the screen
+ *            DC). PASS needs magenta from duplication (or from GDI when duplication is not
+ *            available). It also bumps the KMD's Ps4GpuPictureNow so the UART shows the scan-out.
  *   idx      the triangle with a dynamically indexed local array (indexable temp) in the VS
  * Usage: rsid3d11draw.exe [all | tri | quad | frames N | soak S | idx]
  * Session 0 (SSH): modes that present (all, frames, soak) re-run themselves in the interactive
@@ -709,6 +714,162 @@ test_fullscreen(unsigned frames)
    return f;
 }
 
+/* ---- screen readback gate ---- */
+
+/* Ps4GpuPictureNow += 1 in every state generation's Data key (the KMD dumps the picture on a change). */
+static void
+poke_picture_dump(void)
+{
+   HKEY gens;
+   if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\ps4gpu\\SharedState\\StateV2\\Generations",
+                     0, KEY_READ, &gens) != ERROR_SUCCESS) {
+      out("screen: no KMD state key for the picture dump\n");
+      return;
+   }
+   char name[256];
+   for (DWORD i = 0, n = sizeof name; RegEnumKeyExA(gens, i, name, &n, NULL, NULL, NULL, NULL) == ERROR_SUCCESS;
+        i++, n = sizeof name) {
+      char sub[300];
+      HKEY data;
+      snprintf(sub, sizeof sub, "%s\\Data", name);
+      if (RegOpenKeyExA(gens, sub, 0, KEY_READ | KEY_SET_VALUE, &data) != ERROR_SUCCESS)
+         continue;
+      DWORD v = 0, size = sizeof v;
+      RegQueryValueExA(data, "Ps4GpuPictureNow", NULL, NULL, (BYTE *)&v, &size);
+      v++;
+      LONG e = RegSetValueExA(data, "Ps4GpuPictureNow", 0, REG_DWORD, (const BYTE *)&v, sizeof v);
+      out("screen: Ps4GpuPictureNow = %lu in %s (%ld)\n", v, name, e);
+      RegCloseKey(data);
+   }
+   RegCloseKey(gens);
+}
+
+static int
+close_to(unsigned a, unsigned b)
+{
+   return a + 8 >= b && b + 8 >= a;
+}
+
+static int
+test_screen(void)
+{
+   const int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+   STEP("screen: full-screen window");
+   WNDCLASSW wc = {.lpfnWndProc = DefWindowProcW, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"rsiscr"};
+   RegisterClassW(&wc);
+   HWND hwnd = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"rsid3d11draw screen", WS_POPUP | WS_VISIBLE, 0, 0, w,
+                               h, NULL, NULL, wc.hInstance, NULL);
+   if (!hwnd) {
+      out("FAIL screen: window\n");
+      return 1;
+   }
+   DXGI_SWAP_CHAIN_DESC1 sd = {
+      .Width = (UINT)w, .Height = (UINT)h, .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+   };
+   IDXGISwapChain1 *sc;
+   TRY("screen: swapchain", IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)dev, hwnd, &sd, NULL, NULL, &sc));
+   ID3D11Texture2D *bb;
+   ID3D11RenderTargetView *v;
+   TRY("screen: back buffer", IDXGISwapChain1_GetBuffer(sc, 0, &IID_ID3D11Texture2D, (void **)&bb));
+   TRY("screen: RTV", ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)bb, NULL, &v));
+   const float magenta[4] = {1, 0, 1, 1};
+   STEP("screen: present magenta for 2 s");
+   for (ULONGLONG end = GetTickCount64() + 2000; GetTickCount64() < end;) {
+      ID3D11DeviceContext_ClearRenderTargetView(imm, v, magenta);
+      HRESULT hr = IDXGISwapChain1_Present(sc, 1, 0);
+      PROGRESS();
+      if (FAILED(hr) && !device_ok("screen Present", hr))
+         return 1;
+      MSG msg;
+      while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+         DispatchMessageW(&msg);
+   }
+   poke_picture_dump();
+
+   /* Desktop duplication: what the compositor presents to output 0. */
+   int dup_ok = -1; /* -1 unavailable */
+   STEP("screen: desktop duplication");
+   {
+      IDXGIOutput *o;
+      IDXGIOutput1 *o1;
+      IDXGIOutputDuplication *dup;
+      if (IDXGIAdapter1_EnumOutputs(adapter, 0, &o) == S_OK) {
+         if (SUCCEEDED(IDXGIOutput_QueryInterface(o, &IID_IDXGIOutput1, (void **)&o1))) {
+            HRESULT hr = IDXGIOutput1_DuplicateOutput(o1, (IUnknown *)dev, &dup);
+            if (SUCCEEDED(hr)) {
+               for (int tries = 0; tries < 20 && dup_ok < 0; tries++) {
+                  DXGI_OUTDUPL_FRAME_INFO fi;
+                  IDXGIResource *fr;
+                  ID3D11DeviceContext_ClearRenderTargetView(imm, v, magenta);
+                  IDXGISwapChain1_Present(sc, 1, 0);
+                  PROGRESS();
+                  hr = IDXGIOutputDuplication_AcquireNextFrame(dup, 500, &fi, &fr);
+                  if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+                     continue;
+                  if (FAILED(hr)) {
+                     out("screen: AcquireNextFrame 0x%08lx\n", (unsigned long)hr);
+                     break;
+                  }
+                  ID3D11Texture2D *t;
+                  if (SUCCEEDED(IDXGIResource_QueryInterface(fr, &IID_ID3D11Texture2D, (void **)&t))) {
+                     D3D11_TEXTURE2D_DESC td;
+                     ID3D11Texture2D_GetDesc(t, &td);
+                     td.Usage = D3D11_USAGE_STAGING;
+                     td.BindFlags = 0;
+                     td.MiscFlags = 0;
+                     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                     ID3D11Texture2D *st;
+                     if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &td, NULL, &st))) {
+                        D3D11_MAPPED_SUBRESOURCE m;
+                        ID3D11DeviceContext_CopyResource(imm, (ID3D11Resource *)st, (ID3D11Resource *)t);
+                        if (SUCCEEDED(ID3D11DeviceContext_Map(imm, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) {
+                           const uint8_t *p = (const uint8_t *)m.pData + (td.Height / 2) * m.RowPitch + (td.Width / 2) * 4;
+                           out("screen: duplication %ux%u fmt %u centre B%02x G%02x R%02x\n", td.Width, td.Height,
+                               td.Format, p[0], p[1], p[2]);
+                           dup_ok = close_to(p[0], 0xff) && close_to(p[1], 0) && close_to(p[2], 0xff);
+                           ID3D11DeviceContext_Unmap(imm, (ID3D11Resource *)st, 0);
+                        }
+                        ID3D11Texture2D_Release(st);
+                     }
+                     ID3D11Texture2D_Release(t);
+                  }
+                  IDXGIResource_Release(fr);
+                  IDXGIOutputDuplication_ReleaseFrame(dup);
+               }
+               IDXGIOutputDuplication_Release(dup);
+            } else {
+               out("screen: DuplicateOutput 0x%08lx (no duplication)\n", (unsigned long)hr);
+            }
+            IDXGIOutput1_Release(o1);
+         }
+         IDXGIOutput_Release(o);
+      } else {
+         out("screen: adapter has no output 0\n");
+      }
+   }
+
+   /* GDI: the screen DC. */
+   STEP("screen: GDI GetPixel");
+   int gdi_ok;
+   {
+      HDC dc = GetDC(NULL);
+      COLORREF c = GetPixel(dc, w / 2, h / 2);
+      ReleaseDC(NULL, dc);
+      out("screen: GDI centre R%02x G%02x B%02x\n", GetRValue(c), GetGValue(c), GetBValue(c));
+      gdi_ok = c != CLR_INVALID && close_to(GetRValue(c), 0xff) && close_to(GetGValue(c), 0) && close_to(GetBValue(c), 0xff);
+   }
+
+   ID3D11RenderTargetView_Release(v);
+   ID3D11Texture2D_Release(bb);
+   IDXGISwapChain1_Release(sc);
+   DestroyWindow(hwnd);
+   const int ok = dup_ok >= 0 ? dup_ok : gdi_ok;
+   out("screen: %s (duplication %s, GDI %s)\n", ok ? "ok" : "FAIL",
+       dup_ok < 0 ? "unavailable" : dup_ok ? "magenta" : "NOT magenta", gdi_ok ? "magenta" : "NOT magenta");
+   return !ok;
+}
+
 /* ---- swapchain loop ---- */
 
 static int
@@ -920,7 +1081,7 @@ main(int argc, char **argv)
    DWORD session = 0;
    ProcessIdToSessionId(GetCurrentProcessId(), &session);
    if (session == 0 && !child && (all || !strcmp(mode, "frames") || !strcmp(mode, "soak") || !strcmp(mode, "dwm") ||
-                                     !strcmp(mode, "fullscreen"))) {
+                                     !strcmp(mode, "fullscreen") || !strcmp(mode, "screen"))) {
       unsigned budget = 120 + (!strcmp(mode, "soak") ? (arg ? arg : 60) : 0) + (all ? 60 : 0) +
                         (!strcmp(mode, "frames") ? (arg ? arg : 2000) / 10 : (all ? 200 : 0));
       return relay_to_console(argc, argv, budget);
@@ -958,6 +1119,8 @@ main(int argc, char **argv)
       fails += test_vb();
    if (all || !strcmp(mode, "share"))
       fails += test_share();
+   if (!strcmp(mode, "screen"))
+      fails += test_screen();
    if (!strcmp(mode, "fullscreen"))
       fails += test_fullscreen(arg ? arg : 300);
    if (all || !strcmp(mode, "dwm"))

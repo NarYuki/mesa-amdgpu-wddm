@@ -327,6 +327,10 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
             pipe_resource_reference(&pResource->resource, pResource->wddmSurface);
          else
             DebugPrintf("%s: runtime surface failed %08lx, private resource instead\n", __func__, hr);
+      } else if (shared || primary) {
+         DebugPrintf("%s: %s resource %ux%u %s kept private (no runtime surface for it)\n", __func__,
+                     primary ? "primary" : "shared", templat.width0, templat.height0,
+                     util_format_short_name(templat.format));
       }
    }
    if (!pResource->resource)
