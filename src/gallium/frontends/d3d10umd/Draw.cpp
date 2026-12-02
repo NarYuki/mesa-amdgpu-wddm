@@ -102,10 +102,22 @@ ResolveState(Device *pDevice)
       }
       pipe->bind_gs_state(pipe, gs->handle);
    }
+   const BOOL velems_changed = pDevice->velems_changed;
    update_velems(pDevice);
 
-   if (pDevice->vbuffers_changed) {
-      cso_set_vertex_buffers(pDevice->cso, PIPE_MAX_ATTRIBS, pDevice->vertex_buffers);
+   /* Gallium's set_vertex_buffers takes exactly the bound vertex elements' buffer count
+    * (num_vertex_buffers), and drivers size their arrays by their own limit: radeonsi has 16
+    * slots, so the old PIPE_MAX_ATTRIBS (32) wrote past them (dwm.exe crashed in
+    * si_set_vertex_buffers on the PS4). Re-set the buffers whenever the layout changes too.
+    * (c) 2026 the ps4-uefi authors, MIT (this block). */
+   if (pDevice->vbuffers_changed || velems_changed) {
+      unsigned count = 0;
+      if (pDevice->element_layout) {
+         const struct cso_velems_state *state = &pDevice->element_layout->state;
+         for (unsigned i = 0; i < state->count; i++)
+            count = MAX2(count, state->velems[i].vertex_buffer_index + 1u);
+      }
+      cso_set_vertex_buffers(pDevice->cso, count, pDevice->vertex_buffers);
       pDevice->vbuffers_changed = false;
    }
 }

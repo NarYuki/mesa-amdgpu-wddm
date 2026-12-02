@@ -60,6 +60,22 @@ TraceInit(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
    char path[MAX_PATH];
    DWORD n = GetEnvironmentVariableA("D3D10UMD_TRACE", path, sizeof path);
+   if (!n || n >= sizeof path) {
+      /* dwm.exe gets no environment of ours: HKLM\SOFTWARE\amdgpu-wddm\DesktopRouter\UmdTrace = 1
+       * (REG_DWORD) traces it to C:\ps4gpu-route\umd-dwm-<pid>.txt. */
+      char exe[MAX_PATH];
+      DWORD flag = 0, size = sizeof flag;
+      DWORD len = GetModuleFileNameA(NULL, exe, sizeof exe);
+      const char *base = len ? strrchr(exe, '\\') : NULL;
+      base = base ? base + 1 : exe;
+      n = 0;
+      if (len && !_stricmp(base, "dwm.exe") &&
+          RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\amdgpu-wddm\\DesktopRouter", "UmdTrace",
+                       RRF_RT_REG_DWORD, NULL, &flag, &size) == ERROR_SUCCESS && flag == 1) {
+         CreateDirectoryA("C:\\ps4gpu-route", NULL);
+         n = (DWORD)snprintf(path, sizeof path, "C:\\ps4gpu-route\\umd-dwm-%lu.txt", GetCurrentProcessId());
+      }
+   }
    if (n && n < sizeof path) {
       InitializeCriticalSection(&trace_lock);
       trace_file = fopen(path, "a");

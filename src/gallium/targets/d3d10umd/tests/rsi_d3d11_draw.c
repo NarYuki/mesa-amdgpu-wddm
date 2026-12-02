@@ -8,6 +8,8 @@
  *   frames N N frames (clear + triangle + Present) on a hidden window's swapchain (flip model,
  *            blt model if flip is refused), an offscreen draw check every 500 frames
  *   soak S   the same for S seconds, fps every 10 s, device-removed checked every frame
+ *   vb       a triangle from a vertex buffer through an input layout (slot 1, so the buffer count
+ *            follows the layout), then the SV_VertexID triangle again (layout removed)
  *   share    DWM-style redirection: a MISC_SHARED texture cleared on this device, opened by a second
  *            device (OpenSharedResource), read back there
  *   dwm N    DWM-style composition across processes: a producer process renders a triangle into a
@@ -207,11 +209,13 @@ static const char hlsl[] =
    "VO vs_tri_idx(uint id : SV_VertexID) {\n"
    "   float2 p[3] = { float2(0.0, 0.8), float2(0.8, -0.8), float2(-0.8, -0.8) };\n"
    "   VO o; o.pos = float4(p[id], 0.0, 1.0); o.uv = float2(0.0, 0.0); return o; }\n"
+   "VO vs_vb(float2 p : POSITION) { VO o; o.pos = float4(p, 0.0, 1.0); o.uv = float2(0.0, 0.0); return o; }\n"
    "float4 ps_red(VO i) : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }\n"
    "Texture2D t : register(t0); SamplerState s : register(s0);\n"
    "float4 ps_tex(VO i) : SV_Target { return t.Sample(s, i.uv); }\n";
 
-static ID3D11VertexShader *vs_tri, *vs_quad, *vs_tri_idx;
+static ID3D11VertexShader *vs_tri, *vs_quad, *vs_tri_idx, *vs_vb;
+static ID3DBlob *vs_vb_code;
 static int want_idx;
 static ID3D11PixelShader *ps_red, *ps_tex;
 
@@ -253,6 +257,11 @@ create_shaders(void)
    MAKE(VertexShader, "vs_tri", "vs_4_0", &vs_tri);
    MAKE(VertexShader, "vs_quad", "vs_4_0", &vs_quad);
    MAKE(PixelShader, "ps_red", "ps_4_0", &ps_red);
+   STEP("compile vs_vb");
+   if (compile(fn, "vs_vb", "vs_4_0", &vs_vb_code))
+      return 1;
+   TRY("CreateVertexShader vs_vb", ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(vs_vb_code),
+                                                                   ID3D10Blob_GetBufferSize(vs_vb_code), NULL, &vs_vb));
    MAKE(PixelShader, "ps_tex", "ps_4_0", &ps_tex);
    if (want_idx)
       MAKE(VertexShader, "vs_tri_idx", "vs_4_0", &vs_tri_idx);
@@ -388,6 +397,45 @@ test_quad(void)
    ID3D11SamplerState_Release(smp);
    ID3D11Texture2D_Release(tex);
    out("quad: %s\n", f ? "FAIL" : "ok");
+   return f;
+}
+
+/* ---- vertex buffer + input layout (DWM draws this way) ---- */
+
+static int
+test_vb(void)
+{
+   const float verts[6] = {0.0f, 0.8f, 0.8f, -0.8f, -0.8f, -0.8f};
+   D3D11_BUFFER_DESC bd = {.ByteWidth = sizeof verts, .Usage = D3D11_USAGE_IMMUTABLE,
+                           .BindFlags = D3D11_BIND_VERTEX_BUFFER};
+   D3D11_SUBRESOURCE_DATA init = {verts, 0, 0};
+   D3D11_INPUT_ELEMENT_DESC el = {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+   ID3D11Buffer *vb;
+   ID3D11InputLayout *il;
+   uint32_t px[64 * 64];
+   TRY("vb: buffer", ID3D11Device_CreateBuffer(dev, &bd, &init, &vb));
+   TRY("vb: input layout", ID3D11Device_CreateInputLayout(dev, &el, 1, ID3D10Blob_GetBufferPointer(vs_vb_code),
+                                                          ID3D10Blob_GetBufferSize(vs_vb_code), &il));
+   STEP("vb: draw");
+   UINT stride = 8, offset = 0;
+   bind_target(rtv, 64, 64);
+   ID3D11DeviceContext_ClearRenderTargetView(imm, rtv, clear_blue);
+   ID3D11DeviceContext_IASetInputLayout(imm, il);
+   ID3D11DeviceContext_IASetVertexBuffers(imm, 1, 1, &vb, &stride, &offset);
+   ID3D11DeviceContext_VSSetShader(imm, vs_vb, NULL, 0);
+   ID3D11DeviceContext_PSSetShader(imm, ps_red, NULL, 0);
+   ID3D11DeviceContext_Draw(imm, 3, 0);
+   if (readback(px))
+      return 1;
+   int f = expect(px, 32, 32, 0xff0000ff, "vb inside") | expect(px, 1, 1, 0xffff0000, "vb outside");
+   STEP("vb: layout removed, SV_VertexID triangle");
+   ID3D11Buffer *none = NULL;
+   ID3D11DeviceContext_IASetVertexBuffers(imm, 1, 1, &none, &stride, &offset);
+   ID3D11DeviceContext_IASetInputLayout(imm, NULL);
+   ID3D11InputLayout_Release(il);
+   ID3D11Buffer_Release(vb);
+   f |= test_tri();
+   out("vb: %s\n", f ? "FAIL" : "ok");
    return f;
 }
 
@@ -841,6 +889,8 @@ main(int argc, char **argv)
    }
    if (all || !strcmp(mode, "quad"))
       fails += test_quad();
+   if (all || !strcmp(mode, "vb"))
+      fails += test_vb();
    if (all || !strcmp(mode, "share"))
       fails += test_share();
    if (all || !strcmp(mode, "dwm"))
@@ -868,6 +918,7 @@ main(int argc, char **argv)
    ID3D11Texture2D_Release(rt);
    ID3D11VertexShader_Release(vs_tri);
    ID3D11VertexShader_Release(vs_quad);
+   ID3D11VertexShader_Release(vs_vb);
    if (vs_tri_idx)
       ID3D11VertexShader_Release(vs_tri_idx);
    ID3D11PixelShader_Release(ps_red);
