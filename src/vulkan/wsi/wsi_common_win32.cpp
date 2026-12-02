@@ -50,6 +50,23 @@
 
 struct wsi_win32;
 
+/* PS4_WSI_TIMING=1: every WSI entry that took 100 ms or more, and the first 12 of each, on stderr. */
+struct wsi_win32_timed {
+   const char *what;
+   ULONGLONG t0;
+   wsi_win32_timed(const char *w) : what(w), t0(GetTickCount64()) {}
+   ~wsi_win32_timed()
+   {
+      static int on = -1;
+      static unsigned count;
+      if (on < 0)
+         on = getenv("PS4_WSI_TIMING") != NULL;
+      const ULONGLONG ms = GetTickCount64() - t0;
+      if (on && (ms >= 100 || count++ < 36))
+         fprintf(stderr, "wsi: [%llu] %s: %llu ms\n", t0 % 100000, what, ms);
+   }
+};
+
 struct wsi_win32 {
    struct wsi_interface                     base;
 
@@ -975,6 +992,7 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
                              const VkAcquireNextImageInfoKHR *info,
                              uint32_t *image_index)
 {
+   wsi_win32_timed timed("acquire_next_image");
    struct wsi_win32_swapchain *chain =
       (struct wsi_win32_swapchain *)drv_chain;
 
@@ -1070,6 +1088,7 @@ static VkResult
 wsi_win32_wait_for_present(struct wsi_swapchain *base,
                            uint64_t present_id, uint64_t timeout)
 {
+   wsi_win32_timed timed("wait_for_present");
    struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)base;
    const uint64_t deadline = os_time_get_absolute_timeout(timeout);
    struct timespec abs_time;
@@ -1111,12 +1130,100 @@ wsi_win32_wait_for_present(struct wsi_swapchain *base,
    return result;
 }
 
+/* PS4: a CPU-path image is presented on the GPU instead when the D3D driver of this adapter (radeonsi d3d10umd,
+ * bc250d3d_radeonsi.dll) can take it: that driver wraps the image's memory by its GPU virtual address (the
+ * address space is the process's), copies it on the GPU into a composition swap chain bound to the window and
+ * flips. No CPU copy, no BitBlt. The D3D driver gets into the process by one device made through Microsoft's
+ * d3d11.dll, loaded by its full path because the process may carry its own (DXVK). Any failure: the CPU path. */
+typedef long (*wsi_win32_bridge_fn)(void *, unsigned long long, unsigned, unsigned, unsigned, unsigned, unsigned);
+
+static wsi_win32_bridge_fn
+wsi_win32_bridge(void)
+{
+   static wsi_win32_bridge_fn fn;
+   static bool tried;
+   if (tried)
+      return fn;
+   tried = true;
+   if (getenv("PS4_WSI_BRIDGE") && getenv("PS4_WSI_BRIDGE")[0] == '0')
+      return NULL;
+   /* The driver DLL next to this one (the driver store holds both; the D3D runtime loads the same file from
+    * there, so the process has one copy of it), else one that is already in the process. */
+   HMODULE umd = GetModuleHandleA("bc250d3d_radeonsi.dll");
+   if (!umd) {
+      char path[MAX_PATH + 32];
+      HMODULE self = NULL;
+      if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             (LPCSTR)(void *)&wsi_win32_bridge, &self) &&
+          GetModuleFileNameA(self, path, MAX_PATH)) {
+         char *slash = strrchr(path, '\\');
+         if (slash) {
+            strcpy(slash + 1, "bc250d3d_radeonsi.dll");
+            umd = LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+         }
+      }
+   }
+   fn = umd ? (wsi_win32_bridge_fn)(void *)GetProcAddress(umd, "WindowBridgePresentLinear") : NULL;
+   fprintf(stderr, "wsi: window bridge %s\n", fn ? "found: presents stay on the GPU" : "not available: CPU presents");
+   return fn;
+}
+
+static bool
+wsi_win32_present_by_bridge(struct wsi_win32_swapchain *chain, struct wsi_win32_image *image)
+{
+   const struct wsi_device *wsi = chain->wsi->wsi;
+   static bool failed;
+   unsigned format;
+
+   if (failed || !wsi->win32.get_memory_va)
+      return false;
+   switch (chain->format) {
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      format = 0;
+      break;
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      format = 1;
+      break;
+   default:
+      return false;
+   }
+   const ULONGLONG l0 = GetTickCount64();
+   wsi_win32_bridge_fn bridge = wsi_win32_bridge();
+   if (getenv("PS4_WSI_TIMING") && GetTickCount64() - l0 >= 100)
+      fprintf(stderr, "wsi: finding the bridge took %llu ms\n", GetTickCount64() - l0);
+   if (!bridge)
+      return false;
+   /* The memory that cpu_map maps: the blit buffer when the image is copied into one, else the image's own. */
+   VkDeviceMemory memory = image->base.blit.memory != VK_NULL_HANDLE ? image->base.blit.memory : image->base.memory;
+   const uint64_t va = wsi->win32.get_memory_va(chain->base.device, memory);
+   if (!va)
+      return false;
+   static ULONGLONG last_present;
+   static unsigned presents;
+   const ULONGLONG b0 = GetTickCount64();
+   const long hr = bridge(chain->wnd, va, chain->extent.width, chain->extent.height, image->base.row_pitches[0],
+                          format, chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1 : 0);
+   if (getenv("PS4_WSI_TIMING") && presents++ < 8)
+      fprintf(stderr, "wsi: bridge present %u: %llu ms since the last one returned, %llu ms in the bridge\n", presents,
+              last_present ? b0 - last_present : 0ull, GetTickCount64() - b0);
+   last_present = GetTickCount64();
+   if (hr < 0) {
+      failed = true;
+      fprintf(stderr, "wsi: window bridge present %08lx: CPU presents from now on\n", (unsigned long)hr);
+      return false;
+   }
+   return true;
+}
+
 static VkResult
 wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
                         uint32_t image_index,
                         uint64_t present_id,
                         const VkPresentRegionKHR *damage)
 {
+   wsi_win32_timed timed("queue_present");
    struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *) drv_chain;
    assert(image_index < chain->base.image_count);
    struct wsi_win32_image *image = &chain->images[image_index];
@@ -1140,6 +1247,21 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
    if (result != VK_SUCCESS) {
       wsi_win32_set_image_idle(chain, image);
       return wsi_win32_complete_present(chain, present_id, result);
+   }
+
+   {
+      const ULONGLONG q0 = GetTickCount64();
+      const bool bridged = wsi_win32_present_by_bridge(chain, image);
+      const ULONGLONG q1 = GetTickCount64();
+      if (bridged) {
+         wsi_win32_set_image_idle(chain, image);
+         const ULONGLONG q2 = GetTickCount64();
+         VkResult r = wsi_win32_complete_present(chain, present_id, VK_SUCCESS);
+         if (getenv("PS4_WSI_TIMING") && GetTickCount64() - q0 >= 100)
+            fprintf(stderr, "wsi: queue_present steps: client rect %llu, bridge %llu, idle %llu, complete %llu ms\n",
+                    q0 - timed.t0, q1 - q0, q2 - q1, GetTickCount64() - q2);
+         return r;
+      }
    }
 
    const uint8_t *ptr = (const uint8_t *)image->base.cpu_map;

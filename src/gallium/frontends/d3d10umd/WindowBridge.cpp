@@ -45,6 +45,38 @@ void Destroy(Bridge &b)
    Release(b.device);
 }
 
+/* In a process that carries its own dxgi.dll (DXVK), the loader binds Microsoft's d3d11.dll to that one by its
+ * name, and device creation then faults inside d3d11.dll. So the imports of dxgi.dll in the system d3d11.dll,
+ * bound and delay-loaded, are pointed at the system dxgi.dll, loaded by its full path. Nothing is touched when
+ * the process's dxgi.dll is the system's. */
+void BindImports(HMODULE module, const char *of, HMODULE to)
+{
+   unsigned char *base = (unsigned char *)module;
+   IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+   auto patch = [&](IMAGE_THUNK_DATA *names, IMAGE_THUNK_DATA *iat) {
+      for (; names->u1.AddressOfData; names++, iat++) {
+         FARPROC target = IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)
+                             ? GetProcAddress(to, (LPCSTR)IMAGE_ORDINAL(names->u1.Ordinal))
+                             : GetProcAddress(to, ((IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData))->Name);
+         DWORD old;
+         if (target && VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &old)) {
+            iat->u1.Function = (ULONG_PTR)target;
+            VirtualProtect(&iat->u1.Function, sizeof(void *), old, &old);
+         }
+      }
+   };
+   IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+   if (dir.VirtualAddress)
+      for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir.VirtualAddress); d->Name; d++)
+         if (!lstrcmpiA((const char *)(base + d->Name), of) && d->OriginalFirstThunk)
+            patch((IMAGE_THUNK_DATA *)(base + d->OriginalFirstThunk), (IMAGE_THUNK_DATA *)(base + d->FirstThunk));
+   dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+   if (dir.VirtualAddress)
+      for (IMAGE_DELAYLOAD_DESCRIPTOR *d = (IMAGE_DELAYLOAD_DESCRIPTOR *)(base + dir.VirtualAddress); d->DllNameRVA; d++)
+         if (!lstrcmpiA((const char *)(base + d->DllNameRVA), of))
+            patch((IMAGE_THUNK_DATA *)(base + d->ImportNameTableRVA), (IMAGE_THUNK_DATA *)(base + d->ImportAddressTableRVA));
+}
+
 HRESULT Create(Bridge &b)
 {
    typedef HRESULT (WINAPI *CreateDeviceFn)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *, UINT,
@@ -52,7 +84,22 @@ HRESULT Create(Bridge &b)
    typedef HRESULT (WINAPI *CreateCompositionFn)(IDXGIDevice *, REFIID, void **);
    typedef HRESULT (WINAPI *CreateSurfaceHandleFn)(DWORD, SECURITY_ATTRIBUTES *, HANDLE *);
    /* By name at run time: the driver must not import the runtime it is loaded by. */
-   HMODULE d3d11 = GetModuleHandleA("d3d11.dll");
+   /* The system's d3d11.dll by its full path: in a process that carries its own d3d11.dll (DXVK) the bare name is
+    * that one, and this driver is reached only through Microsoft's runtime. */
+   char system_d3d11[MAX_PATH + 16];
+   UINT n = GetSystemDirectoryA(system_d3d11, MAX_PATH);
+   if (!n || n >= MAX_PATH)
+      return E_FAIL;
+   lstrcatA(system_d3d11, "\\d3d11.dll");
+   HMODULE d3d11 = LoadLibraryExA(system_d3d11, nullptr, 0);
+   {
+      char system_dxgi[MAX_PATH + 16];
+      GetSystemDirectoryA(system_dxgi, MAX_PATH);
+      lstrcatA(system_dxgi, "\\dxgi.dll");
+      HMODULE dxgi = LoadLibraryExA(system_dxgi, nullptr, 0);
+      if (d3d11 && dxgi && GetModuleHandleA("dxgi.dll") != dxgi)
+         BindImports(d3d11, "dxgi.dll", dxgi);
+   }
    HMODULE dcomp = LoadLibraryA("dcomp.dll");
    CreateDeviceFn createDevice = d3d11 ? (CreateDeviceFn)(void *)GetProcAddress(d3d11, "D3D11CreateDevice") : nullptr;
    CreateCompositionFn createComposition =
@@ -116,6 +163,20 @@ HRESULT Create(Bridge &b)
 
 } // namespace
 
+/* One composition period of DWM per interval, on the caller's thread, after a present that asked for it. */
+extern "C" void WindowBridgePace(unsigned SyncInterval)
+{
+   typedef HRESULT (WINAPI *FlushFn)(void);
+   static FlushFn flush;
+   static bool looked;
+   if (!looked) {
+      HMODULE dwm = LoadLibraryA("dwmapi.dll");
+      flush = dwm ? (FlushFn)(void *)GetProcAddress(dwm, "DwmFlush") : nullptr;
+      looked = true;
+   }
+   for (unsigned i = 0; flush && i < SyncInterval && i < 4; i++) flush();
+}
+
 extern "C" int WindowBridgeCreatingDevice(void)
 {
    return t_creating;
@@ -178,7 +239,19 @@ static long PresentOnWorker(void *Window, unsigned Width, unsigned Height, unsig
       b->clientHeight = rc.bottom;
    }
    /* Re-enters this driver on the bridge device: its Present blits the parked source into the back buffer first. */
-   hr = b->swapChain->Present(SyncInterval > 4 ? 4 : SyncInterval, 0);
+   /* The flip never waits and nothing on this thread waits after it: a present that spent 15 ms or more in here
+    * (the swap chain's own sync interval, DwmFlush, the output's WaitForVBlank, even a Sleep) stalled the caller's
+    * next frames for seconds (DXVK on RADV, 2026-12-02; where, is not known). The caller paces itself on its own
+    * thread (WindowBridgePace) when it was asked for a sync interval. */
+   (void)SyncInterval;
+   const ULONGLONG t0 = GetTickCount64();
+   hr = b->swapChain->Present(0, 0);
+   const ULONGLONG ms = GetTickCount64() - t0;
+   if (ms > 500) {
+      static LONG said;
+      if (InterlockedIncrement(&said) <= 4)
+         D3D10UmdErrorPrintf("window bridge: Present(%u) took %llu ms (%08lx)\n", SyncInterval, ms, (unsigned long)hr);
+   }
    ReleaseSRWLockExclusive(&g_lock);
    return hr;
 }
@@ -205,6 +278,7 @@ DWORD WINAPI Worker(void *)
 extern "C" long WindowBridgePresent(void *Window, unsigned Width, unsigned Height, unsigned SyncInterval)
 {
    long result;
+   const ULONGLONG w0 = GetTickCount64();
    AcquireSRWLockExclusive(&g_askLock);
    if (!g_worker) {
       g_ask = CreateEventA(nullptr, FALSE, FALSE, nullptr);
@@ -217,5 +291,38 @@ extern "C" long WindowBridgePresent(void *Window, unsigned Width, unsigned Heigh
    WaitForSingleObject(g_answer, INFINITE);
    result = g_request.result;
    ReleaseSRWLockExclusive(&g_askLock);
+   {
+      static LONG frames;
+      const ULONGLONG wms = GetTickCount64() - w0;
+      if (InterlockedIncrement(&frames) <= 6 || wms > 500)
+         D3D10UmdErrorPrintf("window bridge: frame %ld interval %u: %llu ms in all (%08lx)\n", frames, SyncInterval, wms,
+                             (unsigned long)result);
+   }
+   return result;
+}
+
+namespace {
+WindowBridgeFrame g_frame;
+bool g_frameParked;
+SRWLOCK g_frameLock = SRWLOCK_INIT;      /* one linear frame at a time */
+} // namespace
+
+extern "C" const struct WindowBridgeFrame *WindowBridgeParkedFrame(void)
+{
+   return g_frameParked ? &g_frame : nullptr;
+}
+
+extern "C" long WindowBridgePresentLinear(void *Window, unsigned long long Va, unsigned Width, unsigned Height,
+                                          unsigned PitchBytes, unsigned Format, unsigned SyncInterval)
+{
+   if (!Va || (Va & 0xFFFull) || !Width || !Height || PitchBytes < Width * 4u || (PitchBytes & 3u) || Format > 1)
+      return E_INVALIDARG;
+   AcquireSRWLockExclusive(&g_frameLock);
+   g_frame = WindowBridgeFrame{Va, Width, Height, PitchBytes, Format};
+   g_frameParked = true;
+   long result = WindowBridgePresent(Window, Width, Height, 0);
+   g_frameParked = false;
+   ReleaseSRWLockExclusive(&g_frameLock);
+   if (result >= 0) WindowBridgePace(SyncInterval);
    return result;
 }

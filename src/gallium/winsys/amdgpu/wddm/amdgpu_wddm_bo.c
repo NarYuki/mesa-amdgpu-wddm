@@ -428,7 +428,9 @@ bo_from_handle(struct radeon_winsys *rws, struct winsys_handle *whandle, unsigne
    if (whandle->type != WINSYS_HANDLE_TYPE_D3D12_RES || !whandle->com_obj)
       return NULL;
    const struct amdgpu_wddm_import *im = whandle->com_obj;
-   if (!im->allocation || !im->va || !im->size)
+   /* allocation 0: a surface of another driver in this process, known by its address only (the window bridge's
+    * Vulkan frames). Nothing here needs the handle of an imported buffer. */
+   if (!im->va || !im->size)
       return NULL;
    struct amdgpu_wddm_bo *bo = CALLOC_STRUCT(amdgpu_wddm_bo);
    if (!bo)

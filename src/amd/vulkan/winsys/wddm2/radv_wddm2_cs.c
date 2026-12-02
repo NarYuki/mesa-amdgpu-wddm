@@ -1076,8 +1076,15 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
       if (ctx->ws->bc250_trace_submits || pending_value == 0)
          fprintf(stderr, "bc250: progress before submit previous=%" PRIu64 " observed=%" PRIu64
                          " waits=%u signals=%u\n", pending_value, observed, wait_count, signal_count);
-      if (pending_value && !vk_wddm2_fence_wait(ctx->ws->device_h, &queue->bc250_progress))
-         return VK_ERROR_DEVICE_LOST;
+      {
+         const ULONGLONG w0 = GetTickCount64();
+         if (pending_value && !vk_wddm2_fence_wait(ctx->ws->device_h, &queue->bc250_progress))
+            return VK_ERROR_DEVICE_LOST;
+         const ULONGLONG wms = GetTickCount64() - w0;
+         if (wms > 200)
+            fprintf(stderr, "bc250: the previous submit of this queue took %llu ms to retire (fence %" PRIu64 ")\n",
+                    wms, pending_value);
+      }
       status = radv_wddm2_bc250_submit(ctx, queue, submit);
       if (!NT_SUCCESS(status)) {
          fprintf(stderr, "bc250: native submit failed NTSTATUS=0x%X cs_count=%u\n", status, submit->cs_count);

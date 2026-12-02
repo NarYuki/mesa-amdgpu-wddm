@@ -19,6 +19,23 @@ extern "C" {
  * 0 on success; anything else: the caller presents some other way. Window is a HWND. */
 long WindowBridgePresent(void *Window, unsigned Width, unsigned Height, unsigned SyncInterval);
 
+/* A frame that is not a resource of this driver but a linear 32 bit surface at a GPU virtual address of this
+ * process (the address space is the process's, whichever driver mapped the surface): what the Vulkan driver's WSI
+ * presents. Exported from the driver DLL under this name. Format: 0 B8G8R8A8, 1 R8G8B8A8. The caller has
+ * finished rendering into it. 0 on success. */
+struct WindowBridgeFrame {
+   unsigned long long va;
+   unsigned width, height, pitch, format;
+};
+__declspec(dllexport) long WindowBridgePresentLinear(void *Window, unsigned long long Va, unsigned Width,
+                                                     unsigned Height, unsigned PitchBytes, unsigned Format,
+                                                     unsigned SyncInterval);
+/* The frame parked by WindowBridgePresentLinear for the bridge device's Present, or NULL. */
+const struct WindowBridgeFrame *WindowBridgeParkedFrame(void);
+
+/* The pacing of a present with a sync interval: called by the presenting thread after WindowBridgePresent. */
+void WindowBridgePace(unsigned SyncInterval);
+
 /* TRUE on the thread that is creating a bridge device right now: CreateDevice marks that device. */
 int WindowBridgeCreatingDevice(void);
 

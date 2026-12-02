@@ -40,6 +40,10 @@
 #ifdef D3D10UMD_HW_SCREEN
 #include "WddmSurface.h"
 #include "WindowBridge.h"
+#ifdef D3D10UMD_HW_SCREEN
+#include "frontend/winsys_handle.h"
+#include "amdgpu/wddm/amdgpu_wddm_public.h"
+#endif
 #endif
 
 #include "util/box.h"
@@ -179,8 +183,10 @@ PresentByBridge(struct Device *device, struct pipe_resource *res, HWND hwnd, UIN
    device->pipe->flush(device->pipe, NULL, 0);
    device->sharedDirty = FALSE;
    t_bridgeSource = res;
-   HRESULT hr = (HRESULT)WindowBridgePresent(hwnd, res->width0, res->height0, interval);
+   HRESULT hr = (HRESULT)WindowBridgePresent(hwnd, res->width0, res->height0, 0);
    t_bridgeSource = NULL;
+   if (SUCCEEDED(hr))
+      WindowBridgePace(interval);
    return hr;
 }
 #endif
@@ -199,8 +205,51 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    /* The bridge device: the frame is another device's surface (same screen), copied here on the GPU. The copy keeps
     * the bytes as they are (an sRGB surface is copied as its UNORM twin: the window showed them unconverted before,
     * and so does a classic swap chain). */
-   if (device->windowBridge && t_bridgeSource && pSrcResource && pSrcResource->resource) {
-      struct pipe_resource *from = t_bridgeSource, *to = pSrcResource->resource;
+   struct pipe_resource *bridge_from = device->windowBridge ? t_bridgeSource : NULL;
+   if (device->windowBridge && !bridge_from) {
+      /* A frame of another driver in this process (Vulkan), named by its GPU virtual address: wrapped once as a
+       * linear texture of this screen (the winsys neither owns nor frees it) and kept for the next frames of the
+       * same swap chain image. */
+      const struct WindowBridgeFrame *frame = WindowBridgeParkedFrame();
+      static struct { struct WindowBridgeFrame key; struct pipe_resource *tex; } cache[8];
+      static unsigned next;
+      for (unsigned i = 0; frame && i < ARRAY_SIZE(cache); i++)
+         if (cache[i].tex && !memcmp(&cache[i].key, frame, sizeof *frame) && cache[i].tex->screen == screen)
+            bridge_from = cache[i].tex;
+      if (frame && !bridge_from) {
+         struct amdgpu_wddm_import im = {};
+         im.va = frame->va;
+         im.size = ((UINT64)frame->pitch * frame->height + 4095) & ~4095ull;
+         struct winsys_handle wh = {};
+         wh.type = WINSYS_HANDLE_TYPE_D3D12_RES;
+         wh.com_obj = &im;
+         wh.stride = frame->pitch;
+         wh.format = frame->format ? PIPE_FORMAT_R8G8B8A8_UNORM : PIPE_FORMAT_B8G8R8A8_UNORM;
+         wh.size = im.size;
+         struct pipe_resource templ;
+         memset(&templ, 0, sizeof templ);
+         templ.target = PIPE_TEXTURE_2D;
+         templ.format = (enum pipe_format)wh.format;
+         templ.width0 = frame->width;
+         templ.height0 = frame->height;
+         templ.depth0 = 1;
+         templ.array_size = 1;
+         templ.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED | PIPE_BIND_LINEAR;
+         struct pipe_resource *tex = screen->resource_from_handle(screen, &templ, &wh, 0);
+         if (tex) {
+            const unsigned slot = next++ % ARRAY_SIZE(cache);
+            pipe_resource_reference(&cache[slot].tex, NULL);
+            cache[slot].key = *frame;
+            cache[slot].tex = tex;
+            bridge_from = tex;
+         } else {
+            D3D10UmdErrorPrintf("window bridge: no texture for va %llx %ux%u pitch %u\n", frame->va, frame->width,
+                                frame->height, frame->pitch);
+         }
+      }
+   }
+   if (device->windowBridge && bridge_from && pSrcResource && pSrcResource->resource) {
+      struct pipe_resource *from = bridge_from, *to = pSrcResource->resource;
       struct pipe_blit_info b;
       memset(&b, 0, sizeof b);
       b.src.resource = from;

@@ -29,6 +29,8 @@
 #include <directx/d3d12.h>
 
 #include "radv_device.h"
+#include "radv_device_memory.h"
+#include "radv_buffer.h"
 #include "vk_dxgi.h"
 #include "wsi_common.h"
 
@@ -61,6 +63,14 @@ radv_wddm2_wsi_get_d3d12_command_queue(VkDevice _device)
    return ws->wsi.d3d12_queue;
 }
 
+/* The GPU virtual address of a memory object's buffer (0: none), for wsi_common_win32.cpp's bridge present. */
+static uint64_t
+radv_wddm2_wsi_get_memory_va(VkDevice _device, VkDeviceMemory _memory)
+{
+   VK_FROM_HANDLE(radv_device_memory, memory, _memory);
+   return memory && memory->bo ? radv_buffer_get_va(memory->bo) + 0 : 0;
+}
+
 static bool
 radv_wddm2_wsi_needs_blits(VkDevice _device)
 {
@@ -73,6 +83,7 @@ radv_wddm2_wsi_init(struct radeon_winsys *ws, struct wsi_device *wsi)
    if (radv_wddm2_winsys(ws)->bc250) {
       wsi->sw = true;
       wsi->blit = NULL;
+      wsi->win32.get_memory_va = radv_wddm2_wsi_get_memory_va;
       return;
    }
    wsi->win32.get_d3d12_device = radv_wddm2_wsi_get_d3d12_device;
