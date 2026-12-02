@@ -328,6 +328,40 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context)
       device->hContext = c.hContext;
    }
 
+   /* Diagnostic for the black desktop: compare the presented surface's centre pixel as the GPU
+    * sees it (through radeonsi's VA mapping) with what the CPU sees through the KMD's own mapping
+    * of the allocation (pfnLock2Cb, the segment the KMD's present path reads). Different values
+    * mean the GPU's page tables point somewhere else than the allocation. First 3 presents, then
+    * every 300th. */
+   static unsigned diag_count;
+   if ((diag_count < 3 || diag_count % 300 == 0) && device->KTCallbacks.pfnLock2Cb && device->KTCallbacks.pfnUnlock2Cb &&
+       src->wddmSurface && src->wddmPitch) {
+      struct pipe_resource *t = src->wddmSurface;
+      const unsigned cx = t->width0 / 2, cy = t->height0 / 2;
+      uint32_t gpu = 0xdeadbeef, cpu = 0xdeadbeef;
+      struct pipe_box box;
+      u_box_2d(cx, cy, 1, 1, &box);
+      struct pipe_transfer *xfer = NULL;
+      const void *m = pipe->texture_map(pipe, t, 0, PIPE_MAP_READ, &box, &xfer);
+      if (m) {
+         memcpy(&gpu, m, 4);
+         pipe->texture_unmap(pipe, xfer);
+      }
+      D3DDDICB_LOCK2 lock = {};
+      lock.hAllocation = src->wddmAllocation;
+      HRESULT lhr = device->KTCallbacks.pfnLock2Cb(device->hDevice, &lock);
+      if (SUCCEEDED(lhr) && lock.pData) {
+         memcpy(&cpu, (const uint8_t *)lock.pData + (size_t)cy * src->wddmPitch + cx * 4, 4);
+         D3DDDICB_UNLOCK2 un = {};
+         un.hAllocation = src->wddmAllocation;
+         device->KTCallbacks.pfnUnlock2Cb(device->hDevice, &un);
+      }
+      DebugPrintf("wddm-surface: present #%u alloc %x centre: gpu view %08x, cpu view (Lock2 %08lx) %08x%s\n",
+                  diag_count, src->wddmAllocation, gpu, lhr, cpu,
+                  gpu != cpu && SUCCEEDED(lhr) ? "  <-- MISMATCH: GPU writes do not reach the allocation" : "");
+   }
+   diag_count++;
+
    DXGIDDICB_PRESENT p = {};
    p.hSrcAllocation = src->wddmAllocation;
    p.hDstAllocation = dst ? dst->wddmAllocation : 0;

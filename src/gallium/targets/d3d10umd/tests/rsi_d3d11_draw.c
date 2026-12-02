@@ -785,6 +785,32 @@ test_screen(void)
       while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
          DispatchMessageW(&msg);
    }
+   /* GPU view of the back buffer: did the clear land, as radeonsi sees it? */
+   int gpu_ok = 0;
+   {
+      D3D11_TEXTURE2D_DESC td;
+      ID3D11Texture2D_GetDesc(bb, &td);
+      td.Usage = D3D11_USAGE_STAGING;
+      td.BindFlags = 0;
+      td.MiscFlags = 0;
+      td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ID3D11Texture2D *st;
+      ID3D11DeviceContext_ClearRenderTargetView(imm, v, magenta);
+      if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &td, NULL, &st))) {
+         D3D11_MAPPED_SUBRESOURCE m;
+         ID3D11DeviceContext_CopyResource(imm, (ID3D11Resource *)st, (ID3D11Resource *)bb);
+         if (SUCCEEDED(ID3D11DeviceContext_Map(imm, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) {
+            const uint8_t *p = (const uint8_t *)m.pData + (td.Height / 2) * m.RowPitch + (td.Width / 2) * 4;
+            out("screen: back buffer through radeonsi: centre B%02x G%02x R%02x\n", p[0], p[1], p[2]);
+            gpu_ok = close_to(p[0], 0xff) && close_to(p[1], 0) && close_to(p[2], 0xff);
+            ID3D11DeviceContext_Unmap(imm, (ID3D11Resource *)st, 0);
+         }
+         ID3D11Texture2D_Release(st);
+      }
+      IDXGISwapChain1_Present(sc, 1, 0);
+   }
+   if (!gpu_ok)
+      out("screen: the back buffer itself is not magenta through radeonsi: rendering, not presentation\n");
    poke_picture_dump();
 
    /* Desktop duplication: what the compositor presents to output 0. */
