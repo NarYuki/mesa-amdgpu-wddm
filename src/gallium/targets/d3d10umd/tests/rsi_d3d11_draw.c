@@ -8,7 +8,8 @@
  *   frames N N frames (clear + triangle + Present) on a hidden window's swapchain (flip model,
  *            blt model if flip is refused), an offscreen draw check every 500 frames
  *   soak S   the same for S seconds, fps every 10 s, device-removed checked every frame
- * Usage: rsid3d11draw.exe [all | tri | quad | frames N | soak S]   (all = tri quad frames 2000
+ *   idx      the triangle with a dynamically indexed local array (indexable temp) in the VS
+ * Usage: rsid3d11draw.exe [all | tri | quad | frames N | soak S | idx]   (all = tri quad frames 2000
  * soak 60). Shaders are compiled at run time with the system's d3dcompiler_47.dll.
  * Bounded: a watchdog ends the process with FAIL when no step or frame progresses for 20 s; fatal
  * exceptions are logged with a module+RVA stack. Log and verdict in rsid3d11draw.txt; exit 0 on PASS.
@@ -44,6 +45,7 @@ out(const char *fmt, ...)
 
 static volatile const char *g_step = "start";
 static volatile ULONGLONG g_progress;
+static DWORD g_main_thread;
 #define STEP(name) (g_step = (name), g_progress = GetTickCount64(), out("step: %s\n", (name)))
 #define PROGRESS() (g_progress = GetTickCount64())
 
@@ -85,7 +87,29 @@ on_exception(PEXCEPTION_POINTERS ep)
       return EXCEPTION_CONTINUE_SEARCH;
    char where[300];
    describe(ep->ExceptionRecord->ExceptionAddress, where, sizeof where);
-   out("EXCEPTION 0x%08lx at %s, step %s\n", code, where, (const char *)g_step);
+   out("EXCEPTION 0x%08lx at %s, step %s, thread %lu%s\n", code, where, (const char *)g_step,
+       GetCurrentThreadId(), GetCurrentThreadId() == g_main_thread ? " (main)" : " (not the main thread)");
+   if (ep->ExceptionRecord->NumberParameters >= 2)
+      out("  access %s 0x%llx\n", ep->ExceptionRecord->ExceptionInformation[0] == 8 ? "execute"
+                                  : ep->ExceptionRecord->ExceptionInformation[0] ? "write" : "read",
+          (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
+   /* A jump into data leaves no unwindable frame: scan the faulting stack for return addresses
+    * into loaded modules (the caller chain, with some noise). */
+   {
+      const ULONG_PTR *sp = (const ULONG_PTR *)ep->ContextRecord->Rsp;
+      out("  rsp 0x%p, return-address candidates:\n", (const void *)sp);
+      for (unsigned i = 0, shown = 0; i < 512 && shown < 24; i++) {
+         HMODULE m = NULL;
+         if (IsBadReadPtr(sp + i, sizeof(*sp)))
+            break;
+         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCWSTR)sp[i], &m)) {
+            describe((const void *)sp[i], where, sizeof where);
+            out("    [rsp+0x%x] %s\n", i * 8, where);
+            shown++;
+         }
+      }
+   }
    void *frames[48];
    USHORT nf = RtlCaptureStackBackTrace(0, 48, frames, NULL);
    for (USHORT i = 0; i < nf; i++) {
@@ -162,17 +186,24 @@ typedef HRESULT(WINAPI *PFN_D3DCOMPILE)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADE
 
 static const char hlsl[] =
    "struct VO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+   /* No local arrays: a dynamically indexed array becomes an indexable temp (x#[]), a separate
+    * translator path, tested on its own by the "idx" mode. */
    "VO vs_tri(uint id : SV_VertexID) {\n"
+   "   float x = id == 1 ? 0.8 : (id == 2 ? -0.8 : 0.0); float y = id == 0 ? 0.8 : -0.8;\n"
+   "   VO o; o.pos = float4(x, y, 0.0, 1.0); o.uv = float2(0.0, 0.0); return o; }\n"
+   "VO vs_quad(uint id : SV_VertexID) {\n"
+   "   float x = (id == 2 || id == 4 || id == 5) ? 1.0 : -1.0;\n"
+   "   float y = (id == 1 || id == 2 || id == 4) ? 1.0 : -1.0;\n"
+   "   VO o; o.pos = float4(x, y, 0.0, 1.0); o.uv = float2(x * 0.5 + 0.5, 0.5 - y * 0.5); return o; }\n"
+   "VO vs_tri_idx(uint id : SV_VertexID) {\n"
    "   float2 p[3] = { float2(0.0, 0.8), float2(0.8, -0.8), float2(-0.8, -0.8) };\n"
    "   VO o; o.pos = float4(p[id], 0.0, 1.0); o.uv = float2(0.0, 0.0); return o; }\n"
-   "VO vs_quad(uint id : SV_VertexID) {\n"
-   "   float2 c[6] = { float2(-1,-1), float2(-1,1), float2(1,1), float2(-1,-1), float2(1,1), float2(1,-1) };\n"
-   "   VO o; o.pos = float4(c[id], 0.0, 1.0); o.uv = float2(c[id].x * 0.5 + 0.5, 0.5 - c[id].y * 0.5); return o; }\n"
    "float4 ps_red(VO i) : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }\n"
    "Texture2D t : register(t0); SamplerState s : register(s0);\n"
    "float4 ps_tex(VO i) : SV_Target { return t.Sample(s, i.uv); }\n";
 
-static ID3D11VertexShader *vs_tri, *vs_quad;
+static ID3D11VertexShader *vs_tri, *vs_quad, *vs_tri_idx;
+static int want_idx;
 static ID3D11PixelShader *ps_red, *ps_tex;
 
 static int
@@ -199,19 +230,24 @@ create_shaders(void)
       return 1;
    }
    ID3DBlob *b;
-   STEP("compile + create shaders");
-   if (compile(fn, "vs_tri", "vs_4_0", &b) ||
-       FAILED(ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &vs_tri)))
-      return 1;
-   if (compile(fn, "vs_quad", "vs_4_0", &b) ||
-       FAILED(ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &vs_quad)))
-      return 1;
-   if (compile(fn, "ps_red", "ps_4_0", &b) ||
-       FAILED(ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_red)))
-      return 1;
-   if (compile(fn, "ps_tex", "ps_4_0", &b) ||
-       FAILED(ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_tex)))
-      return 1;
+#define MAKE(kind, entry, target, out_ptr)                                                        \
+   do {                                                                                          \
+      STEP("compile " entry);                                                                    \
+      if (compile(fn, entry, target, &b))                                                        \
+         return 1;                                                                               \
+      out("  %s: %u bytes of DXBC\n", entry, (unsigned)ID3D10Blob_GetBufferSize(b));             \
+      TRY("Create" #kind " " entry,                                                              \
+          ID3D11Device_Create##kind(dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, \
+                                    out_ptr));                                                   \
+      ID3D10Blob_Release(b);                                                                     \
+   } while (0)
+   MAKE(VertexShader, "vs_tri", "vs_4_0", &vs_tri);
+   MAKE(VertexShader, "vs_quad", "vs_4_0", &vs_quad);
+   MAKE(PixelShader, "ps_red", "ps_4_0", &ps_red);
+   MAKE(PixelShader, "ps_tex", "ps_4_0", &ps_tex);
+   if (want_idx)
+      MAKE(VertexShader, "vs_tri_idx", "vs_4_0", &vs_tri_idx);
+#undef MAKE
    return 0;
 }
 
@@ -466,16 +502,26 @@ main(int argc, char **argv)
    int all = !strcmp(mode, "all"), fails = 0;
 
    vlog = fopen("rsid3d11draw.txt", "w");
+   g_main_thread = GetCurrentThreadId();
    g_progress = GetTickCount64();
    AddVectoredExceptionHandler(1, on_exception);
    CreateThread(NULL, 0, watchdog, NULL, 0, NULL);
 
+   want_idx = !strcmp(mode, "idx");
    if (create_device() || create_shaders() || create_target()) {
       out("rsid3d11draw: FAIL\n");
       return 1;
    }
    if (all || !strcmp(mode, "tri"))
       fails += test_tri();
+   if (want_idx) {
+      /* The indexable-temp variant of the triangle. */
+      ID3D11VertexShader *plain = vs_tri;
+      vs_tri = vs_tri_idx;
+      STEP("idx: triangle through an indexable temp");
+      fails += test_tri();
+      vs_tri = plain;
+   }
    if (all || !strcmp(mode, "quad"))
       fails += test_quad();
    if (all || !strcmp(mode, "frames") || !strcmp(mode, "soak")) {
@@ -501,6 +547,8 @@ main(int argc, char **argv)
    ID3D11Texture2D_Release(rt);
    ID3D11VertexShader_Release(vs_tri);
    ID3D11VertexShader_Release(vs_quad);
+   if (vs_tri_idx)
+      ID3D11VertexShader_Release(vs_tri_idx);
    ID3D11PixelShader_Release(ps_red);
    ID3D11PixelShader_Release(ps_tex);
    ID3D11DeviceContext_Release(imm);
