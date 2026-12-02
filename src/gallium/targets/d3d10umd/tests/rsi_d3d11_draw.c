@@ -230,12 +230,13 @@ static const char hlsl[] =
    "cbuffer CB : register(b0) { float4 so; float4 tint; };\n"
    "struct VI { float2 p : POSITION; float2 uv : TEXCOORD0; };\n"
    "VO vs_dwm(VI i) { VO o; o.pos = float4(i.p * so.xy + so.zw, 0.0, 1.0); o.uv = i.uv; return o; }\n"
-   "float4 ps_dwm(VO i) : SV_Target { return t.Sample(s, i.uv) * tint; }\n";
+   "float4 ps_dwm(VO i) : SV_Target { return t.Sample(s, i.uv) * tint; }\n"
+   "float4 ps_cb(VO i) : SV_Target { return tint; }\n";
 
 static ID3D11VertexShader *vs_tri, *vs_quad, *vs_tri_idx, *vs_vb;
 static ID3DBlob *vs_vb_code, *vs_dwm_code;
 static ID3D11VertexShader *vs_dwm;
-static ID3D11PixelShader *ps_dwm;
+static ID3D11PixelShader *ps_dwm, *ps_cb;
 static int want_idx;
 static ID3D11PixelShader *ps_red, *ps_tex;
 
@@ -283,6 +284,7 @@ create_shaders(void)
    TRY("CreateVertexShader vs_dwm", ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(vs_dwm_code),
                                                                     ID3D10Blob_GetBufferSize(vs_dwm_code), NULL, &vs_dwm));
    MAKE(PixelShader, "ps_dwm", "ps_4_0", &ps_dwm);
+   MAKE(PixelShader, "ps_cb", "ps_4_0", &ps_cb);
    STEP("compile vs_vb");
    if (compile(fn, "vs_vb", "vs_4_0", &vs_vb_code))
       return 1;
@@ -473,7 +475,7 @@ static int device_ok(const char *where, HRESULT present_hr);
  * fullscreen swap chain ---- */
 
 struct DwmState {
-   ID3D11Buffer *vb, *ib, *cb;
+   ID3D11Buffer *vb, *ib, *cb, *ib6;
    ID3D11InputLayout *il;
    ID3D11Texture2D *tex;
    ID3D11ShaderResourceView *srv;
@@ -495,6 +497,11 @@ dwm_state(struct DwmState *d)
    bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
    init.pSysMem = idx;
    TRY("dwmlike: ib", ID3D11Device_CreateBuffer(dev, &bd, &init, &d->ib));
+   {
+      const uint16_t idx6[6] = {0, 1, 2, 3, 4, 5};
+      init.pSysMem = idx6;
+      TRY("dwmlike: ib6", ID3D11Device_CreateBuffer(dev, &bd, &init, &d->ib6));
+   }
    bd.ByteWidth = sizeof cbdata;
    bd.Usage = D3D11_USAGE_DEFAULT;
    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -596,6 +603,55 @@ dwm_expect(const uint8_t *img, unsigned pitch, unsigned w, unsigned h, int bgra,
    return f;
 }
 
+/* One feature at a time, each against the known-good SV_VertexID quad (vs_quad) with a red or
+ * texture shader, so a failing part names the feature. Results at the centre of a 64x64 target. */
+static int
+dwm_part(const char *name, uint32_t want, void (*setup)(struct DwmState *), struct DwmState *d,
+         ID3D11PixelShader *ps, int indexed)
+{
+   uint32_t px[64 * 64];
+   const float black[4] = {0, 0, 0, 1};
+   STEP(name);
+   bind_target(rtv, 64, 64);
+   ID3D11DeviceContext_ClearRenderTargetView(imm, rtv, black);
+   ID3D11DeviceContext_IASetInputLayout(imm, NULL);
+   ID3D11DeviceContext_VSSetShader(imm, vs_quad, NULL, 0);
+   ID3D11DeviceContext_PSSetShader(imm, ps, NULL, 0);
+   if (setup)
+      setup(d);
+   if (indexed)
+      ID3D11DeviceContext_DrawIndexed(imm, 6, 0, 0);
+   else
+      ID3D11DeviceContext_Draw(imm, 6, 0);
+   dwm_unbind();
+   if (readback(px))
+      return 1;
+   int f = expect(px, 32, 32, want, name);
+   out("  part %-28s %s\n", name, f ? "FAIL" : "ok");
+   return f;
+}
+
+static struct DwmState *g_dwm;
+static ID3D11Buffer *g_cb_immutable;
+static void set_cb_updated(struct DwmState *d) { ID3D11DeviceContext_PSSetConstantBuffers(imm, 0, 1, &d->cb); }
+static void set_cb_immutable(struct DwmState *d) { ID3D11DeviceContext_PSSetConstantBuffers(imm, 0, 1, &g_cb_immutable); }
+static void set_ib(struct DwmState *d)
+{
+   ID3D11DeviceContext_IASetIndexBuffer(imm, d->ib6, DXGI_FORMAT_R16_UINT, 0);
+}
+static void set_scissor(struct DwmState *d)
+{
+   D3D11_RECT sc = {0, 0, 48, 64};
+   ID3D11DeviceContext_RSSetState(imm, d->rs);
+   ID3D11DeviceContext_RSSetScissorRects(imm, 1, &sc);
+}
+static void set_blend(struct DwmState *d) { ID3D11DeviceContext_OMSetBlendState(imm, d->blend, NULL, 0xffffffff); }
+static void set_mip_texture(struct DwmState *d)
+{
+   ID3D11DeviceContext_PSSetShaderResources(imm, 0, 1, &d->srv);
+   ID3D11DeviceContext_PSSetSamplers(imm, 0, 1, &d->smp);
+}
+
 static int
 test_dwmlike(unsigned frames)
 {
@@ -603,11 +659,30 @@ test_dwmlike(unsigned frames)
    uint32_t px[64 * 64];
    if (dwm_state(&d))
       return 1;
+   g_dwm = &d;
+   {
+      const float cbdata[8] = {1, 1, 0, 0, 1, 1, 1, 1};
+      D3D11_BUFFER_DESC bd = {.ByteWidth = sizeof cbdata, .Usage = D3D11_USAGE_IMMUTABLE,
+                              .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+      D3D11_SUBRESOURCE_DATA init = {cbdata, 0, 0};
+      TRY("dwmlike: immutable cb", ID3D11Device_CreateBuffer(dev, &bd, &init, &g_cb_immutable));
+   }
+   /* Bisect: each feature alone. White = the CB tint, red = ps_red, red at the centre (x=32 is
+    * the right half of the texture: green) for the texture. */
+   int parts = 0;
+   parts += dwm_part("baseline (ps_red, Draw)", 0xff0000ff, NULL, &d, ps_red, 0);
+   parts += dwm_part("DrawIndexed (index buffer)", 0xff0000ff, set_ib, &d, ps_red, 1);
+   parts += dwm_part("scissor (left 48 of 64)", 0xff0000ff, set_scissor, &d, ps_red, 0);
+   parts += dwm_part("premultiplied blend", 0xff0000ff, set_blend, &d, ps_red, 0);
+   parts += dwm_part("constant buffer, immutable", 0xffffffff, set_cb_immutable, &d, ps_cb, 0);
+   parts += dwm_part("constant buffer, UpdateSubresource", 0xffffffff, set_cb_updated, &d, ps_cb, 0);
+   parts += dwm_part("2-level texture, UpdateSubresource", 0xff00ff00, set_mip_texture, &d, ps_tex, 0);
+   out("dwmlike parts: %d failing\n", parts);
    STEP("dwmlike: offscreen");
    dwm_draw(&d, rtv, 64, 64);
    if (readback(px))
       return 1;
-   int f = dwm_expect((const uint8_t *)px, 64 * 4, 64, 64, 0, "dwmlike offscreen");
+   int f = parts | dwm_expect((const uint8_t *)px, 64 * 4, 64, 64, 0, "dwmlike offscreen");
 
    /* The same through an exclusive-fullscreen sequential swap chain (primaries + rotation):
     * after each Present the new back buffer is the previous frame (sequential), so it must hold
@@ -678,6 +753,8 @@ test_dwmlike(unsigned frames)
    ID3D11Buffer_Release(d.vb);
    ID3D11Buffer_Release(d.ib);
    ID3D11Buffer_Release(d.cb);
+   ID3D11Buffer_Release(d.ib6);
+   ID3D11Buffer_Release(g_cb_immutable);
    out("dwmlike: %s\n", f ? "FAIL" : "ok");
    return f;
 }
