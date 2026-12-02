@@ -318,7 +318,10 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
       Device *pDevice = CastDevice(hDevice);
       const bool shared = (pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0;
       const bool primary = pCreateResource->pPrimaryDesc != NULL;
-      if ((shared || primary) && WddmSurfacesEnabled(pDevice) && templat.target == PIPE_TEXTURE_2D &&
+      /* As the CPU UMD: presentable resources too, so that the runtime's present (and dxgkrnl's
+       * redirected blit, which reads the source allocation) sees the resource's own storage. */
+      const bool presentable = (pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
+      if ((shared || primary || presentable) && WddmSurfacesEnabled(pDevice) && templat.target == PIPE_TEXTURE_2D &&
           templat.last_level == 0 && templat.array_size == 1 && templat.nr_samples <= 1 &&
           WddmSurfaceFormatSupported(templat.format)) {
          HRESULT hr = WddmCreateSurface(pDevice, pResource, &templat, primary, shared,
