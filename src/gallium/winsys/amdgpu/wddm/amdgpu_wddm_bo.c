@@ -238,10 +238,13 @@ bo_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment,
    const enum radeon_bo_domain req_domain = domain;
    if (ws->cache_max) {
       struct pb_buffer_lean *hit = bo_from_cache(ws, size, util_logbase2(align), domain, flags);
-      if (hit)
+      if (hit) {
+         __atomic_fetch_add(&amdgpu_wddm_g_stats.bo_cache_hits, 1, __ATOMIC_RELAXED);
          return hit;
+      }
    }
 
+   __atomic_fetch_add(&amdgpu_wddm_g_stats.bo_kernel_creates, 1, __ATOMIC_RELAXED);
    struct amdgpu_wddm_bo *bo = CALLOC_STRUCT(amdgpu_wddm_bo);
    if (!bo)
       return NULL;
@@ -362,9 +365,18 @@ bo_map(struct radeon_winsys *rws, struct pb_buffer_lean *buf, struct radeon_cmdb
             return NULL;
          amdgpu_wddm_cs_flush_for_map(rcs);
       }
-      if (!rws->buffer_wait(rws, buf, (usage & PIPE_MAP_DONTBLOCK) ? 0 : OS_TIMEOUT_INFINITE,
-                            RADEON_USAGE_READWRITE))
+      if (wbo(buf)->last_fence && !(usage & PIPE_MAP_DONTBLOCK) && !bo_idle(wbo(buf))) {
+         const int64_t t0 = os_time_get_nano();
+         __atomic_fetch_add(&amdgpu_wddm_g_stats.map_waits, 1, __ATOMIC_RELAXED);
+         bool ok = rws->buffer_wait(rws, buf, OS_TIMEOUT_INFINITE, RADEON_USAGE_READWRITE);
+         __atomic_fetch_add(&amdgpu_wddm_g_stats.map_wait_us, (uint64_t)(os_time_get_nano() - t0) / 1000,
+                            __ATOMIC_RELAXED);
+         if (!ok)
+            return NULL;
+      } else if (!rws->buffer_wait(rws, buf, (usage & PIPE_MAP_DONTBLOCK) ? 0 : OS_TIMEOUT_INFINITE,
+                                   RADEON_USAGE_READWRITE)) {
          return NULL;
+      }
    }
    if (!bo->map) {
       D3DKMT_LOCK2 lock = {.hDevice = bo->ws->device, .hAllocation = bo->handle};

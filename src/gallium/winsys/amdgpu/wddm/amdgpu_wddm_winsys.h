@@ -101,6 +101,15 @@ amdgpu_wddm_bo(struct pb_buffer_lean *buf)
 bool amdgpu_wddm_fence_wait(struct amdgpu_wddm_winsys *ws, struct amdgpu_wddm_fence *f, uint64_t timeout);
 void amdgpu_wddm_fence_ref(struct amdgpu_wddm_fence **dst, struct amdgpu_wddm_fence *src);
 
+extern struct amdgpu_wddm_stats amdgpu_wddm_g_stats;
+static inline void
+amdgpu_wddm_stat_time(uint64_t *total, uint64_t *max, uint64_t us)
+{
+   __atomic_fetch_add(total, us, __ATOMIC_RELAXED);
+   if (us > *max)
+      *max = us; /* racy maximum: diagnostics only */
+}
+
 struct bc250_alloc_blob;
 void amdgpu_wddm_fill_alloc_blob(struct bc250_alloc_blob *blob, uint64_t size, uint64_t alignment,
                                  enum radeon_bo_domain domain, enum radeon_bo_flag flags);

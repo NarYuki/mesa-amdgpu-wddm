@@ -28,6 +28,15 @@
 #define CS_EPILOG_DW    16         /* room for padding */
 #define IB_SLOTS        4
 
+struct amdgpu_wddm_stats amdgpu_wddm_g_stats;
+
+void
+amdgpu_wddm_stats_take(struct amdgpu_wddm_stats *out)
+{
+   *out = amdgpu_wddm_g_stats;
+   memset(&amdgpu_wddm_g_stats, 0, sizeof(amdgpu_wddm_g_stats));
+}
+
 /* ---- fences ---- */
 
 static void
@@ -61,6 +70,8 @@ fence_signalled(struct amdgpu_wddm_fence *f)
    return f->submitted && *f->ctx->sync_cpu >= f->value;
 }
 
+static bool fence_wait_blocking(struct amdgpu_wddm_winsys *ws, struct amdgpu_wddm_fence *f, uint64_t timeout);
+
 bool
 amdgpu_wddm_fence_wait(struct amdgpu_wddm_winsys *ws, struct amdgpu_wddm_fence *f, uint64_t timeout)
 {
@@ -72,6 +83,17 @@ amdgpu_wddm_fence_wait(struct amdgpu_wddm_winsys *ws, struct amdgpu_wddm_fence *
       return false;
    if (!f->submitted)
       return false; /* deferred fence whose flush never happened: not waitable */
+   const int64_t t0 = os_time_get_nano();
+   bool r = fence_wait_blocking(ws, f, timeout);
+   __atomic_fetch_add(&amdgpu_wddm_g_stats.fence_waits, 1, __ATOMIC_RELAXED);
+   amdgpu_wddm_stat_time(&amdgpu_wddm_g_stats.fence_wait_us, &amdgpu_wddm_g_stats.fence_wait_max_us,
+                         (uint64_t)(os_time_get_nano() - t0) / 1000);
+   return r;
+}
+
+static bool
+fence_wait_blocking(struct amdgpu_wddm_winsys *ws, struct amdgpu_wddm_fence *f, uint64_t timeout)
+{
 
    if (timeout == OS_TIMEOUT_INFINITE) {
       D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w = {
@@ -532,6 +554,7 @@ cs_flush(struct radeon_cmdbuf *rcs, unsigned flags, struct pipe_fence_handle **o
    sc.BroadcastContextCount = 1;
    sc.BroadcastContext[0] = ctx->context;
    _mm_sfence(); /* the IB is in WC memory */
+   const int64_t submit_t0 = os_time_get_nano();
    NTSTATUS st = ws->kmt.SubmitCommand(&sc);
    if (!NT_SUCCESS(st)) {
       fprintf(stderr, "amdgpu-wddm: SubmitCommand failed 0x%x (%u bytes)\n", (unsigned)st, bytes);
@@ -554,6 +577,9 @@ cs_flush(struct radeon_cmdbuf *rcs, unsigned flags, struct pipe_fence_handle **o
       ctx->sw_status = PIPE_UNKNOWN_CONTEXT_RESET;
       ret = -1;
    }
+   __atomic_fetch_add(&amdgpu_wddm_g_stats.submits, 1, __ATOMIC_RELAXED);
+   amdgpu_wddm_stat_time(&amdgpu_wddm_g_stats.submit_us, &amdgpu_wddm_g_stats.submit_max_us,
+                         (uint64_t)(os_time_get_nano() - submit_t0) / 1000);
    fence->value = value;
    fence->submitted = true;
    amdgpu_wddm_fence_ref(&slot->fence, fence);

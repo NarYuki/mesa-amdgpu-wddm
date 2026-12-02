@@ -49,6 +49,14 @@ amdgpu_wddm_winsys_create(const struct amdgpu_wddm_adapter *adapter,
                           const struct pipe_screen_config *config,
                           amdgpu_wddm_screen_create_t screen_create, uint64_t debug_flags);
 
+/* Process-wide winsys counters since the last call (taken and reset), for the UMD trace. */
+struct amdgpu_wddm_stats {
+   uint64_t submits, submit_us, submit_max_us;
+   uint64_t fence_waits, fence_wait_us, fence_wait_max_us;
+   uint64_t bo_kernel_creates, bo_cache_hits, map_waits, map_wait_us;
+};
+void amdgpu_wddm_stats_take(struct amdgpu_wddm_stats *out);
+
 /* radeonsi's WDDM entry point (si_pipe.c). */
 struct pipe_screen *
 radeonsi_screen_create_wddm(const struct amdgpu_wddm_adapter *adapter,

@@ -334,6 +334,21 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context, UI
    if (++device->stats.presents % 60 == 0 || perf_now - perf_last > 10ll * 1000 * 1000 * 1000) {
       const double n = (double)(device->stats.presents % 60 ? device->stats.presents % 60 : 60);
       perf_last = perf_now;
+      {
+         struct amdgpu_wddm_stats w;
+         amdgpu_wddm_stats_take(&w);
+         const double secs = device->stats.windowStart ? (perf_now - device->stats.windowStart) / 1e9 : 0;
+         DebugPrintf("perf: %.1f s, %.1f presents/s; pfnPresentCb %.2f ms/present; winsys: %llu submits (avg %llu us, "
+                     "max %llu us), %llu fence waits (avg %llu us, max %llu us), %llu map waits (%llu us total), "
+                     "%llu kernel BO creates, %llu BO cache hits\n",
+                     secs, secs > 0 ? n / secs : 0.0, device->stats.presentCbTicks / n / 1e6,
+                     (unsigned long long)w.submits, (unsigned long long)(w.submits ? w.submit_us / w.submits : 0),
+                     (unsigned long long)w.submit_max_us, (unsigned long long)w.fence_waits,
+                     (unsigned long long)(w.fence_waits ? w.fence_wait_us / w.fence_waits : 0),
+                     (unsigned long long)w.fence_wait_max_us, (unsigned long long)w.map_waits,
+                     (unsigned long long)w.map_wait_us, (unsigned long long)w.bo_kernel_creates,
+                     (unsigned long long)w.bo_cache_hits);
+      }
       DebugPrintf("perf: last %.0f presents: per frame %.1f draws, %.1f flushes (%.2f waited), cb0 %.1f memcpy / %.1f gpu "
                   "copies, %.2f ms waiting in Flush, %.2f ms present blit+wait\n",
                   n, device->stats.draws / n, device->stats.flushes / n, device->stats.flushWaits / n,
@@ -357,6 +372,7 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context, UI
       const UINT64 presents = device->stats.presents;
       memset(&device->stats, 0, sizeof device->stats);
       device->stats.presents = presents;
+      device->stats.windowStart = perf_now;
    }
    if (!done)
       return DXGI_ERROR_DEVICE_HUNG;
@@ -410,7 +426,9 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context, UI
    p.hDstAllocation = dst ? dst->wddmAllocation : 0;
    p.hContext = device->hContext;
    p.pDXGIContext = dxgi_context;
+   const int64_t cb_t0 = os_time_get_nano();
    HRESULT hr = device->pDXGIBaseCallbacks->pfnPresentCb(device->hDevice, &p);
+   device->stats.presentCbTicks += os_time_get_nano() - cb_t0;
    /* One line per present in the D3D10UMD trace: which allocation went to the KMD, whether it is
     * the resource's own storage (primary/shared) or its copy, and the format/size. */
    DebugPrintf("wddm-surface: present flags %x src alloc %x va %llx (%s%s, %ux%u fmt %s) dst alloc %x: %08lx\n",

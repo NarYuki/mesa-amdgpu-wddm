@@ -117,7 +117,8 @@ struct Device
    BOOL sharedDirty;
    struct {
       UINT64 draws, flushes, flushWaits, cb0Uploads, cb0GpuCopies, presents;
-      UINT64 waitTicks, presentCopyTicks;
+      UINT64 waitTicks, presentCopyTicks, presentCbTicks;
+      INT64 windowStart;
    } stats;
 
    D3DDDI_DEVICECALLBACKS KTCallbacks;
