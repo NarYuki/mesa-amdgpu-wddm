@@ -216,7 +216,11 @@ WddmCreateSurface(Device *device, Resource *res, const struct pipe_resource *tem
    info.PrivateDriverDataSize = sizeof lb;
    info.Flags.Primary = primary ? 1 : 0;
    info.VidPnSourceId = vidpn;
-   E26r group = {E26R_MAGIC, 2, shared ? 1u : 0u, (primary ? 1u : 0u) | (shared ? 2u : 0u)};
+   /* No CPU_READ (2): that asks the KMD for cached system memory, which the CPU UMD wanted for its
+    * CPU readers. Our surfaces are rendered and read by the GPU, and the KMD's present blit takes
+    * its source only from contiguous VRAM ("blit skipped: source pages not contiguous VRAM"): an
+    * app's window never reached DWM's redirection surface. */
+   E26r group = {E26R_MAGIC, 2, shared ? 1u : 0u, primary ? 1u : 0u};
    D3DDDICB_ALLOCATE alloc = {};
    alloc.hResource = res->hRTResource;
    alloc.pPrivateDriverData = &group;
@@ -226,14 +230,19 @@ WddmCreateSurface(Device *device, Resource *res, const struct pipe_resource *tem
    HRESULT hr = device->KTCallbacks.pfnAllocateCb(device->hDevice, &alloc);
    DebugPrintf("wddm-surface: Allocate %ux%u fmt %u primary %u shared %u: %08lx alloc %x\n", w, h, format, primary,
                shared, hr, info.hAllocation);
-   if (FAILED(hr))
+   if (FAILED(hr)) {
+      D3D10UmdErrorPrintf("runtime surface %ux%u fmt %u primary %u shared %u: pfnAllocateCb %08lx\n", w, h, format,
+                          primary, shared, (unsigned long)hr);
       return hr;
+   }
    res->wddmOwned = TRUE;
    res->wddmShared = shared;
    res->wddmPitch = lb.pitch;
    hr = MapAndImport(device, res, info.hAllocation, lb, templ->format, templ);
-   if (FAILED(hr))
+   if (FAILED(hr)) {
+      D3D10UmdErrorPrintf("runtime surface %ux%u: map/import %08lx\n", w, h, (unsigned long)hr);
       WddmReleaseSurface(device, res);
+   }
    return hr;
 }
 
@@ -252,6 +261,8 @@ WddmOpenSurface(Device *device, Resource *res, const D3D10DDIARG_OPENRESOURCE *o
    if (lb.magic != LB7A_MAGIC || format == PIPE_FORMAT_NONE || !lb.width || !lb.height ||
        lb.pitch < lb.width * 4 || lb.size < (UINT64)lb.pitch * lb.height) {
       DebugPrintf("wddm-surface: OpenResource: not an LB7A surface this UMD reads (fmt %u)\n", lb.format);
+      D3D10UmdErrorPrintf("OpenResource: not an LB7A surface this UMD reads (magic %08x fmt %u %ux%u)\n", lb.magic,
+                          lb.format, lb.width, lb.height);
       return E_INVALIDARG;
    }
    res->Format = dxgi;
@@ -261,6 +272,8 @@ WddmOpenSurface(Device *device, Resource *res, const D3D10DDIARG_OPENRESOURCE *o
    res->wddmPitch = lb.pitch;
    HRESULT hr = MapAndImport(device, res, oi.hAllocation, lb, format, NULL);
    DebugPrintf("wddm-surface: OpenResource %ux%u alloc %x: %08lx\n", lb.width, lb.height, oi.hAllocation, hr);
+   if (FAILED(hr))
+      D3D10UmdErrorPrintf("OpenResource %ux%u alloc %x: %08lx\n", lb.width, lb.height, oi.hAllocation, (unsigned long)hr);
    return hr;
 }
 
@@ -331,14 +344,15 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context, UI
    const int64_t perf_now = os_time_get_nano();
    if (!perf_last)
       perf_last = perf_now;
-   if (++device->stats.presents % 60 == 0 || perf_now - perf_last > 10ll * 1000 * 1000 * 1000) {
+   if ((++device->stats.presents % 60 == 0 || perf_now - perf_last > 10ll * 1000 * 1000 * 1000) &&
+       (D3D10UmdPerfActive() || D3D10UmdTraceActive())) {
       const double n = (double)(device->stats.presents % 60 ? device->stats.presents % 60 : 60);
       perf_last = perf_now;
       {
          struct amdgpu_wddm_stats w;
          amdgpu_wddm_stats_take(&w);
          const double secs = device->stats.windowStart ? (perf_now - device->stats.windowStart) / 1e9 : 0;
-         DebugPrintf("perf: %.1f s, %.1f presents/s; pfnPresentCb %.2f ms/present; winsys: %llu submits (avg %llu us, "
+         D3D10UmdPerfPrintf("perf: %.1f s, %.1f presents/s; pfnPresentCb %.2f ms/present; winsys: %llu submits (avg %llu us, "
                      "max %llu us), %llu fence waits (avg %llu us, max %llu us), %llu map waits (%llu us total), "
                      "%llu kernel BO creates, %llu BO cache hits\n",
                      secs, secs > 0 ? n / secs : 0.0, device->stats.presentCbTicks / n / 1e6,
@@ -349,13 +363,13 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context, UI
                      (unsigned long long)w.map_wait_us, (unsigned long long)w.bo_kernel_creates,
                      (unsigned long long)w.bo_cache_hits);
       }
-      DebugPrintf("perf: last %.0f presents: per frame %.1f draws, %.1f flushes (%.2f waited), cb0 %.1f memcpy / %.1f gpu "
+      D3D10UmdPerfPrintf("perf: last %.0f presents: per frame %.1f draws, %.1f flushes (%.2f waited), cb0 %.1f memcpy / %.1f gpu "
                   "copies, %.2f ms waiting in Flush, %.2f ms present blit+wait\n",
                   n, device->stats.draws / n, device->stats.flushes / n, device->stats.flushWaits / n,
                   device->stats.cb0Uploads / n, device->stats.cb0GpuCopies / n, device->stats.waitTicks / n / 1e6,
                   device->stats.presentCopyTicks / n / 1e6);
       /* What this device sees in the shared surfaces it opened (DWM: the apps' buffers). */
-      for (unsigned k = 0; k < device->numSharedTextures && k < 8; k++) {
+      for (unsigned k = 0; D3D10UmdTraceActive() && k < device->numSharedTextures && k < 8; k++) {
          struct pipe_resource *t = device->sharedTextures[k];
          struct pipe_box b;
          u_box_2d(t->width0 / 2, t->height0 / 2, 1, 1, &b);
@@ -374,8 +388,10 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context, UI
       device->stats.presents = presents;
       device->stats.windowStart = perf_now;
    }
-   if (!done)
+   if (!done) {
+      D3D10UmdErrorPrintf("present: the GPU did not finish within 2 s: DXGI_ERROR_DEVICE_HUNG\n");
       return DXGI_ERROR_DEVICE_HUNG;
+   }
 
    if (!device->hContext) {
       D3DDDICB_CREATECONTEXTVIRTUAL c = {};
@@ -429,6 +445,9 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context, UI
    const int64_t cb_t0 = os_time_get_nano();
    HRESULT hr = device->pDXGIBaseCallbacks->pfnPresentCb(device->hDevice, &p);
    device->stats.presentCbTicks += os_time_get_nano() - cb_t0;
+   if (FAILED(hr))
+      D3D10UmdErrorPrintf("pfnPresentCb %08lx (src alloc %x, dst alloc %x)\n", (unsigned long)hr, p.hSrcAllocation,
+                          p.hDstAllocation);
    /* One line per present in the D3D10UMD trace: which allocation went to the KMD, whether it is
     * the resource's own storage (primary/shared) or its copy, and the format/size. */
    DebugPrintf("wddm-surface: present flags %x src alloc %x va %llx (%s%s, %ux%u fmt %s) dst alloc %x: %08lx\n",

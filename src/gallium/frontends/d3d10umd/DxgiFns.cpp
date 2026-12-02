@@ -151,6 +151,7 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
                                pPresentData->pDXGIContext, pPresentData->Flags.Value);
       if (SUCCEEDED(hr) || hr == DXGI_ERROR_DEVICE_HUNG)
          return hr;
+      D3D10UmdErrorPrintf("_Present: runtime present %08lx, falling back to GDI\n", (unsigned long)hr);
       static bool logged;
       if (!logged) {
          logged = true;
@@ -234,6 +235,9 @@ _SetDisplayMode( DXGI_DDI_ARG_SETDISPLAYMODE *SetDisplayMode )
       mode.hPrimaryAllocation = res->wddmAllocation;
       HRESULT hr = device->KTCallbacks.pfnSetDisplayModeCb(device->hDevice, &mode);
       DebugPrintf("_SetDisplayMode: alloc %x: %08lx\n", res->wddmAllocation, hr);
+      if (FAILED(hr))
+         D3D10UmdErrorPrintf("_SetDisplayMode: pfnSetDisplayModeCb %08lx (alloc %x)\n", (unsigned long)hr,
+                             res->wddmAllocation);
       return hr;
    }
 #endif
@@ -400,8 +404,13 @@ _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResour
    }
 
 #ifdef D3D10UMD_HW_SCREEN
-   if (!CastPipeDevice(RotateResourceIdentities->hDevice)->screen->flush_frontbuffer)
-      return RotateIdentitiesHw(RotateResourceIdentities);
+   if (!CastPipeDevice(RotateResourceIdentities->hDevice)->screen->flush_frontbuffer) {
+      HRESULT hr = RotateIdentitiesHw(RotateResourceIdentities);
+      if (FAILED(hr))
+         D3D10UmdErrorPrintf("_RotateResourceIdentities: %08lx (%u resources)\n", (unsigned long)hr,
+                             RotateResourceIdentities->Resources);
+      return hr;
+   }
 #endif
 
    struct pipe_context *pipe = CastPipeDevice(RotateResourceIdentities->hDevice);

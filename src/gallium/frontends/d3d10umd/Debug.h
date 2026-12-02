@@ -62,6 +62,9 @@ AssertFail(const char *expr, const char *file, unsigned line, const char *functi
 
 void D3D10UmdTraceWrite(const char *text);
 bool D3D10UmdTraceActive(void);
+bool D3D10UmdPerfActive(void);
+void D3D10UmdPerfPrintf(const char *format, ...);
+void D3D10UmdErrorPrintf(const char *format, ...);
 void D3D10UmdTraceEntry(const char *function);
 
 /* Entry tracing to the D3D10UMD_TRACE file (Debug.cpp); a no-op when it is unset. */

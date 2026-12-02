@@ -178,14 +178,18 @@ DeviceSamplerViewSlots(struct pipe_context *pipe, mesa_shader_stage stage)
 }
 
 
+/* Every error reported to the runtime is also logged (always-on error log, Debug.cpp), with the
+ * DDI it came from: a D3D error is what makes DWM fail fast (dwmcore 0x8898008d). */
 static inline void
-SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
+SetErrorAt(D3D10DDI_HDEVICE hDevice, HRESULT hr, const char *where)
 {
    if (FAILED(hr)) {
       Device *pDevice = CastDevice(hDevice);
+      D3D10UmdErrorPrintf("SetError %08lx from %s\n", (unsigned long)hr, where);
       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
    }
 }
+#define SetError(hDevice, hr) SetErrorAt((hDevice), (hr), __func__)
 
 
 struct Resource
