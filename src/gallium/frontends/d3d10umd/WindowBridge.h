@@ -33,6 +33,10 @@ __declspec(dllexport) long WindowBridgePresentLinear(void *Window, unsigned long
 /* The frame parked by WindowBridgePresentLinear for the bridge device's Present, or NULL. */
 const struct WindowBridgeFrame *WindowBridgeParkedFrame(void);
 
+/* As WindowBridgePresent, without waiting: the frame is the stage texture the caller filled. The result is the
+ * last finished present's. */
+long WindowBridgePresentAsync(void *Window, unsigned Width, unsigned Height);
+
 /* The pacing of a present with a sync interval: called by the presenting thread after WindowBridgePresent. */
 void WindowBridgePace(unsigned SyncInterval);
 

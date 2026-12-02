@@ -244,7 +244,16 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
       return;
    }
 
-   bool wait = !!(Flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
+   /* GetData never blocks: it answers "still drawing" until the result is there. What it owes the application is
+    * that the result can arrive, so the commands are submitted here unless the application said DO_NOT_FLUSH -
+    * and even then after a few polls, because an application that polls with that flag and never flushes (Unity
+    * 2019 at start-up: Muse Dash sat in this loop for ever, 2026-12-02) would otherwise wait on commands that
+    * are still in the driver. (The flag used to be read the other way round: wait if DO_NOT_FLUSH, and never
+    * flush at all.) */
+   const bool no_flush = !!(Flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
+   if (state && (!no_flush || pQuery->GetDataCount++ >= 2))
+      pipe->flush(pipe, NULL, 0);
+   bool wait = false;
    union pipe_query_result result;
 
    memset(&result, 0, sizeof result);

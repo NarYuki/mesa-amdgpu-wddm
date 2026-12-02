@@ -258,47 +258,84 @@ static long PresentOnWorker(void *Window, unsigned Width, unsigned Height, unsig
 
 /* The runtime is not re-entrant on a thread that is inside one of its driver calls (the application's Present is):
  * a device created there, or a Present issued there, faults inside d3d11.dll. So everything the bridge asks of the
- * runtime happens on one thread of its own, and the presenting thread waits for it. */
+ * runtime happens on one thread of its own.
+ *
+ * Two ways in. Synchronous (WindowBridgePresent): the caller waits for the bridge's Present. Asynchronous
+ * (WindowBridgePresentAsync): the caller leaves the frame in the stage texture and goes on; the worker presents the
+ * newest one. A D3D application's Present must take the second way: overlays hook IDXGISwapChain::Present for
+ * the whole process and hold their lock while the application's Present runs, so the bridge's own Present, made
+ * on the worker during it, waited for that lock for ever while the application waited for the worker (Steam's
+ * gameoverlayrenderer64.dll with Muse Dash, 2026-12-02). */
 namespace {
 struct Request { void *window; unsigned width, height, interval; long result; };
-Request g_request;
+Request g_request, g_async;
+bool g_syncPending, g_asyncPending;
+volatile LONG g_asyncResult;       /* the last asynchronous present's result; S_OK before the first */
 HANDLE g_ask, g_answer, g_worker;
-SRWLOCK g_askLock = SRWLOCK_INIT;
+SRWLOCK g_askLock = SRWLOCK_INIT, g_queueLock = SRWLOCK_INIT;
 
 DWORD WINAPI Worker(void *)
 {
    for (;;) {
       WaitForSingleObject(g_ask, INFINITE);
-      g_request.result = PresentOnWorker(g_request.window, g_request.width, g_request.height, g_request.interval);
-      SetEvent(g_answer);
+      for (;;) {
+         Request r;
+         bool sync = false, any = false;
+         AcquireSRWLockExclusive(&g_queueLock);
+         if (g_syncPending) { r = g_request; g_syncPending = false; sync = any = true; }
+         else if (g_asyncPending) { r = g_async; g_asyncPending = false; any = true; }
+         ReleaseSRWLockExclusive(&g_queueLock);
+         if (!any) break;
+         const long result = PresentOnWorker(r.window, r.width, r.height, r.interval);
+         if (sync) { g_request.result = result; SetEvent(g_answer); }
+         else InterlockedExchange(&g_asyncResult, result);
+      }
    }
+}
+
+bool EnsureWorker()
+{
+   static SRWLOCK lock = SRWLOCK_INIT;
+   AcquireSRWLockExclusive(&lock);
+   if (!g_worker) {
+      g_ask = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+      g_answer = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+      if (g_ask && g_answer) g_worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
+   }
+   const bool ok = g_worker != nullptr;
+   ReleaseSRWLockExclusive(&lock);
+   return ok;
 }
 } // namespace
 
 extern "C" long WindowBridgePresent(void *Window, unsigned Width, unsigned Height, unsigned SyncInterval)
 {
    long result;
-   const ULONGLONG w0 = GetTickCount64();
+   if (!EnsureWorker()) return E_OUTOFMEMORY;
    AcquireSRWLockExclusive(&g_askLock);
-   if (!g_worker) {
-      g_ask = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-      g_answer = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-      if (g_ask && g_answer) g_worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
-   }
-   if (!g_worker) { ReleaseSRWLockExclusive(&g_askLock); return E_OUTOFMEMORY; }
+   AcquireSRWLockExclusive(&g_queueLock);
    g_request = Request{Window, Width, Height, SyncInterval, E_FAIL};
+   g_syncPending = true;
+   ReleaseSRWLockExclusive(&g_queueLock);
    SetEvent(g_ask);
    WaitForSingleObject(g_answer, INFINITE);
    result = g_request.result;
    ReleaseSRWLockExclusive(&g_askLock);
-   {
-      static LONG frames;
-      const ULONGLONG wms = GetTickCount64() - w0;
-      if (InterlockedIncrement(&frames) <= 6 || wms > 500)
-         D3D10UmdErrorPrintf("window bridge: frame %ld interval %u: %llu ms in all (%08lx)\n", frames, SyncInterval, wms,
-                             (unsigned long)result);
-   }
    return result;
+}
+
+/* The frame is in the stage texture (DxgiFns.cpp); the worker presents it when it gets to it, the newest frame
+ * replacing one it has not started. Returns the result of the last present that ran: a failure there is how the
+ * caller learns to stop using the bridge. */
+extern "C" long WindowBridgePresentAsync(void *Window, unsigned Width, unsigned Height)
+{
+   if (!EnsureWorker()) return E_OUTOFMEMORY;
+   AcquireSRWLockExclusive(&g_queueLock);
+   g_async = Request{Window, Width, Height, 0, 0};
+   g_asyncPending = true;
+   ReleaseSRWLockExclusive(&g_queueLock);
+   SetEvent(g_ask);
+   return InterlockedCompareExchange(&g_asyncResult, 0, 0);
 }
 
 namespace {

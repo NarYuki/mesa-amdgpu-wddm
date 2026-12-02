@@ -166,25 +166,65 @@ PresentByGdi(struct Device *device, struct pipe_resource *res, void *dxgi_contex
 }
 
 #ifdef D3D10UMD_HW_SCREEN
-/* The frame a window present parked for the bridge device's Present, which runs on the bridge's own thread while
- * the presenting thread waits (WindowBridgePresent serializes: one frame at a time for the process). */
-static struct pipe_resource *volatile t_bridgeSource;
+/* The stage: a texture of this screen that holds the newest frame of a window present until the bridge device's
+ * Present has copied it into its back buffer. The application's thread fills it (a GPU blit in its own context)
+ * and goes on; the bridge's thread reads it. Both hold a reference taken under the lock. */
+static struct pipe_resource *g_bridgeStage;
+static SRWLOCK g_bridgeStageLock = SRWLOCK_INIT;
 
-/* A present that names a window, on the GPU (WindowBridge.h): the application's rendering is submitted, then the
- * bridge's swap chain presents, and its device's _Present (below) blits this surface into its back buffer first. */
+/* A present that names a window, on the GPU (WindowBridge.h): the frame goes into the stage by a blit, the
+ * application's commands are submitted, and the bridge's swap chain presents it afterwards on its own thread
+ * (never during this call: see WindowBridge.cpp on overlays). */
 static HRESULT
 PresentByBridge(struct Device *device, struct pipe_resource *res, HWND hwnd, UINT interval)
 {
+   struct pipe_context *pipe = device->pipe;
+   struct pipe_screen *screen = pipe->screen;
    const enum pipe_format f = res->format;
    if (f != PIPE_FORMAT_B8G8R8A8_UNORM && f != PIPE_FORMAT_B8G8R8X8_UNORM && f != PIPE_FORMAT_B8G8R8A8_SRGB &&
        f != PIPE_FORMAT_B8G8R8X8_SRGB && f != PIPE_FORMAT_R8G8B8A8_UNORM && f != PIPE_FORMAT_R8G8B8X8_UNORM &&
        f != PIPE_FORMAT_R8G8B8A8_SRGB && f != PIPE_FORMAT_R10G10B10A2_UNORM && f != PIPE_FORMAT_R16G16B16A16_FLOAT)
       return E_NOTIMPL;
-   device->pipe->flush(device->pipe, NULL, 0);
+
+   AcquireSRWLockExclusive(&g_bridgeStageLock);
+   if (g_bridgeStage && (g_bridgeStage->width0 != res->width0 || g_bridgeStage->height0 != res->height0 ||
+                         g_bridgeStage->screen != screen))
+      pipe_resource_reference(&g_bridgeStage, NULL);
+   if (!g_bridgeStage) {
+      struct pipe_resource t;
+      memset(&t, 0, sizeof t);
+      t.target = PIPE_TEXTURE_2D;
+      t.format = PIPE_FORMAT_B8G8R8A8_UNORM;
+      t.width0 = res->width0;
+      t.height0 = res->height0;
+      t.depth0 = 1;
+      t.array_size = 1;
+      t.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+      g_bridgeStage = screen->resource_create(screen, &t);
+   }
+   struct pipe_resource *stage = NULL;
+   pipe_resource_reference(&stage, g_bridgeStage);
+   ReleaseSRWLockExclusive(&g_bridgeStageLock);
+   if (!stage)
+      return E_OUTOFMEMORY;
+
+   /* The bytes as they are: an sRGB surface is copied as its UNORM twin, as a classic swap chain shows them. */
+   struct pipe_blit_info b;
+   memset(&b, 0, sizeof b);
+   b.src.resource = res;
+   b.src.format = util_format_linear(res->format);
+   u_box_2d(0, 0, res->width0, res->height0, &b.src.box);
+   b.dst.resource = stage;
+   b.dst.format = stage->format;
+   u_box_2d(0, 0, stage->width0, stage->height0, &b.dst.box);
+   b.mask = PIPE_MASK_RGBA;
+   b.filter = PIPE_TEX_FILTER_NEAREST;
+   pipe->blit(pipe, &b);
+   pipe->flush(pipe, NULL, 0);
    device->sharedDirty = FALSE;
-   t_bridgeSource = res;
-   HRESULT hr = (HRESULT)WindowBridgePresent(hwnd, res->width0, res->height0, 0);
-   t_bridgeSource = NULL;
+   pipe_resource_reference(&stage, NULL);
+
+   HRESULT hr = (HRESULT)WindowBridgePresentAsync(hwnd, res->width0, res->height0);
    if (SUCCEEDED(hr))
       WindowBridgePace(interval);
    return hr;
@@ -205,7 +245,15 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    /* The bridge device: the frame is another device's surface (same screen), copied here on the GPU. The copy keeps
     * the bytes as they are (an sRGB surface is copied as its UNORM twin: the window showed them unconverted before,
     * and so does a classic swap chain). */
-   struct pipe_resource *bridge_from = device->windowBridge ? t_bridgeSource : NULL;
+   /* The bridge device: the frame is the stage (a D3D application's, same screen) or a surface of another driver
+    * in this process named by its address (Vulkan). Copied here on the GPU into this swap chain's back buffer. */
+   struct pipe_resource *bridge_from = NULL, *bridge_stage = NULL;
+   if (device->windowBridge && !WindowBridgeParkedFrame()) {
+      AcquireSRWLockShared(&g_bridgeStageLock);
+      pipe_resource_reference(&bridge_stage, g_bridgeStage);
+      ReleaseSRWLockShared(&g_bridgeStageLock);
+      bridge_from = bridge_stage && bridge_stage->screen == screen ? bridge_stage : NULL;
+   }
    if (device->windowBridge && !bridge_from) {
       /* A frame of another driver in this process (Vulkan), named by its GPU virtual address: wrapped once as a
        * linear texture of this screen (the winsys neither owns nor frees it) and kept for the next frames of the
@@ -262,6 +310,7 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
       b.filter = PIPE_TEX_FILTER_NEAREST;
       device->pipe->blit(device->pipe, &b);
    }
+   pipe_resource_reference(&bridge_stage, NULL);
 #endif
 
 #ifdef D3D10UMD_HW_SCREEN
@@ -282,13 +331,61 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
       DWORD n = GetEnvironmentVariableA("D3D10UMD_WINDOW_PRESENT", v, sizeof v);
       window_mode = !(n && n < sizeof v) ? 0 : !strcmp(v, "runtime") ? 1 : !strcmp(v, "gdi") ? 2 : 0;
    }
-   const bool to_window = kmt_present && kmt_present->hWindow != NULL && !device->windowBridge;
+   /* Only a Blt: a flip-model chain can name its window too (Unity's does, with a frame-latency waitable object),
+    * and that one must be flipped by the runtime, or DXGI never signals the waitable and the application stops
+    * after the frames its latency allows (Muse Dash: two presents, then nothing, 2026-12-02). */
+   const bool to_window = kmt_present && kmt_present->hWindow != NULL && !device->windowBridge &&
+                          kmt_present->Flags.Blt && !kmt_present->Flags.RedirectedFlip && !kmt_present->Flags.Flip;
+   {
+      static unsigned said;
+      if (kmt_present && said < 4 && D3D10UmdTraceActive()) {
+         said++;
+         DebugPrintf("_Present: window %p KMT flags %08x DDI flags %x interval %u -> %s\n", (void *)kmt_present->hWindow,
+                     kmt_present->Flags.Value, pPresentData->Flags.Value, (unsigned)pPresentData->FlipInterval,
+                     to_window ? "window present" : "runtime");
+      }
+   }
    if (to_window && window_mode == 0 && pSrcResource && pSrcResource->resource && WddmSurfacesEnabled(device)) {
       static bool bridge_failed;
       if (!bridge_failed) {
-         HRESULT hr = PresentByBridge(device, pSrcResource->resource, kmt_present->hWindow, pPresentData->FlipInterval);
-         if (SUCCEEDED(hr))
+         /* A sync interval is not paced here: DXGI does that itself, on the token below. */
+         HRESULT hr = PresentByBridge(device, pSrcResource->resource, kmt_present->hWindow, 0);
+         if (SUCCEEDED(hr)) {
+            /* The frame is on its way through the bridge, but DXGI still owes DWM a present of this chain: with
+             * a sync interval it waits, after this call, for the present it believes was queued, and an
+             * application that presents with interval 1 never came back from its second Present (Unity, Muse
+             * Dash, 2026-12-02; a benchmark with interval 0 never showed it). So the runtime present is made too,
+             * cut down to one pixel: dxgkrnl queues its token (its CPU copy of a window present is then one
+             * pixel, under the bridge's visual), and DXGI's wait ends when DWM takes it. */
+            if (pPresentData->FlipInterval != 0) {
+               D3DKMT_PRESENT *kp = (D3DKMT_PRESENT *)pPresentData->pDXGIContext;
+               static const RECT one = {0, 0, 1, 1};
+               const D3DKMT_PRESENT saved = *kp;
+               kp->SrcRect = one;
+               kp->DstRect = one;
+               kp->SubRectCnt = 1;
+               kp->pSrcSubRects = &one;
+               kp->Flags.SrcRectValid = 1;
+               kp->Flags.DstRectValid = 1;
+               HRESULT token = WddmPresent(device, pSrcResource, CastResource(pPresentData->hDstResource),
+                                           pPresentData->pDXGIContext, pPresentData->Flags.Value);
+               kp->SrcRect = saved.SrcRect;
+               kp->DstRect = saved.DstRect;
+               kp->SubRectCnt = saved.SubRectCnt;
+               kp->pSrcSubRects = saved.pSrcSubRects;
+               kp->Flags = saved.Flags;
+               if (FAILED(token)) {
+                  static bool said_token;
+                  if (!said_token) {
+                     said_token = true;
+                     D3D10UmdErrorPrintf("_Present: the one-pixel runtime present under the bridge: %08lx\n",
+                                         (unsigned long)token);
+                  }
+                  WindowBridgePace(pPresentData->FlipInterval);
+               }
+            }
             return S_OK;
+         }
          bridge_failed = true;
          D3D10UmdErrorPrintf("_Present: window bridge %08lx, window presents take the runtime path from now on\n",
                              (unsigned long)hr);
