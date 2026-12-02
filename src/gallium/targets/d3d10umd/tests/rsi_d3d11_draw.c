@@ -1,0 +1,513 @@
+/*
+ * Copyright © 2026 the ps4-uefi authors
+ * SPDX-License-Identifier: MIT
+ *
+ * D3D11 draws on the AMD adapter through the router (bc250d3d_radeonsi.dll), toward DWM:
+ *   tri      VS+PS triangle into a 64x64 target, readback of inside and outside pixels
+ *   quad     a 2x2 texture through a point sampler on a full-target quad, readback per quadrant
+ *   frames N N frames (clear + triangle + Present) on a hidden window's swapchain (flip model,
+ *            blt model if flip is refused), an offscreen draw check every 500 frames
+ *   soak S   the same for S seconds, fps every 10 s, device-removed checked every frame
+ * Usage: rsid3d11draw.exe [all | tri | quad | frames N | soak S]   (all = tri quad frames 2000
+ * soak 60). Shaders are compiled at run time with the system's d3dcompiler_47.dll.
+ * Bounded: a watchdog ends the process with FAIL when no step or frame progresses for 20 s; fatal
+ * exceptions are logged with a module+RVA stack. Log and verdict in rsid3d11draw.txt; exit 0 on PASS.
+ */
+#define COBJMACROS
+#define INITGUID
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <psapi.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static FILE *vlog;
+static void
+out(const char *fmt, ...)
+{
+   va_list ap;
+   va_start(ap, fmt);
+   vprintf(fmt, ap);
+   va_end(ap);
+   if (vlog) {
+      va_start(ap, fmt);
+      vfprintf(vlog, fmt, ap);
+      va_end(ap);
+      fflush(vlog);
+   }
+   fflush(stdout);
+}
+
+static volatile const char *g_step = "start";
+static volatile ULONGLONG g_progress;
+#define STEP(name) (g_step = (name), g_progress = GetTickCount64(), out("step: %s\n", (name)))
+#define PROGRESS() (g_progress = GetTickCount64())
+
+static DWORD WINAPI
+watchdog(void *arg)
+{
+   for (;;) {
+      Sleep(1000);
+      if (GetTickCount64() - g_progress > 20000) {
+         out("FAIL watchdog: no progress in 20 s (step: %s)\nrsid3d11draw: FAIL\n", (const char *)g_step);
+         ExitProcess(3);
+      }
+   }
+   return 0;
+}
+
+static void
+describe(const void *addr, char *buf, size_t n)
+{
+   HMODULE m = NULL;
+   wchar_t path[MAX_PATH];
+   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          (LPCWSTR)addr, &m) && GetModuleFileNameW(m, path, MAX_PATH)) {
+      const wchar_t *b = wcsrchr(path, L'\\');
+      snprintf(buf, n, "%ls+0x%llx", b ? b + 1 : path, (unsigned long long)((const char *)addr - (const char *)m));
+   } else {
+      snprintf(buf, n, "%p", addr);
+   }
+}
+
+static LONG CALLBACK
+on_exception(PEXCEPTION_POINTERS ep)
+{
+   DWORD code = ep->ExceptionRecord->ExceptionCode;
+   if (code < 0xC0000000u || code == 0xE06D7363u)
+      return EXCEPTION_CONTINUE_SEARCH;
+   static volatile LONG once;
+   if (InterlockedExchange(&once, 1))
+      return EXCEPTION_CONTINUE_SEARCH;
+   char where[300];
+   describe(ep->ExceptionRecord->ExceptionAddress, where, sizeof where);
+   out("EXCEPTION 0x%08lx at %s, step %s\n", code, where, (const char *)g_step);
+   void *frames[48];
+   USHORT nf = RtlCaptureStackBackTrace(0, 48, frames, NULL);
+   for (USHORT i = 0; i < nf; i++) {
+      describe(frames[i], where, sizeof where);
+      out("  #%u %s\n", i, where);
+   }
+   out("rsid3d11draw: FAIL (exception)\n");
+   return EXCEPTION_CONTINUE_SEARCH;
+}
+
+#define TRY(what, expr)                                                                          \
+   do {                                                                                          \
+      STEP(what);                                                                                \
+      HRESULT hr_ = (expr);                                                                      \
+      if (FAILED(hr_)) {                                                                         \
+         out("FAIL %s: 0x%08lx\n", what, (unsigned long)hr_);                                    \
+         return 1;                                                                               \
+      }                                                                                          \
+   } while (0)
+
+/* ---- device ---- */
+
+static ID3D11Device *dev;
+static ID3D11DeviceContext *imm;
+static IDXGIFactory2 *factory;
+static IDXGIAdapter1 *adapter;
+
+static int
+create_device(void)
+{
+   const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+   D3D_FEATURE_LEVEL got;
+   IDXGIAdapter1 *it;
+   DXGI_ADAPTER_DESC1 desc;
+
+   TRY("CreateDXGIFactory1", CreateDXGIFactory1(&IID_IDXGIFactory2, (void **)&factory));
+   for (UINT i = 0; IDXGIFactory2_EnumAdapters1(factory, i, &it) == S_OK; i++) {
+      IDXGIAdapter1_GetDesc1(it, &desc);
+      if (!adapter && desc.VendorId == 0x1002) {
+         adapter = it;
+         out("adapter: %ls %04x:%04x\n", desc.Description, desc.VendorId, desc.DeviceId);
+      } else {
+         IDXGIAdapter1_Release(it);
+      }
+   }
+   if (!adapter) {
+      out("FAIL no adapter with vendor 0x1002\n");
+      return 1;
+   }
+   TRY("D3D11CreateDevice", D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, levels, 3,
+                                              D3D11_SDK_VERSION, &dev, &got, &imm));
+   out("feature level 0x%x\n", (unsigned)got);
+
+   HMODULE mods[1024];
+   DWORD need = 0;
+   int radeonsi = 0;
+   if (EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &need))
+      for (DWORD i = 0; i < need / sizeof(HMODULE) && i < 1024; i++) {
+         wchar_t path[MAX_PATH];
+         if (GetModuleFileNameW(mods[i], path, MAX_PATH) && wcsstr(path, L"bc250d3d_radeonsi.dll"))
+            radeonsi = 1;
+      }
+   if (!radeonsi) {
+      out("FAIL bc250d3d_radeonsi.dll is not loaded (see C:\\ps4gpu-route)\n");
+      return 1;
+   }
+   return 0;
+}
+
+/* ---- shaders ---- */
+
+typedef HRESULT(WINAPI *PFN_D3DCOMPILE)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
+                                         LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
+
+static const char hlsl[] =
+   "struct VO { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+   "VO vs_tri(uint id : SV_VertexID) {\n"
+   "   float2 p[3] = { float2(0.0, 0.8), float2(0.8, -0.8), float2(-0.8, -0.8) };\n"
+   "   VO o; o.pos = float4(p[id], 0.0, 1.0); o.uv = float2(0.0, 0.0); return o; }\n"
+   "VO vs_quad(uint id : SV_VertexID) {\n"
+   "   float2 c[6] = { float2(-1,-1), float2(-1,1), float2(1,1), float2(-1,-1), float2(1,1), float2(1,-1) };\n"
+   "   VO o; o.pos = float4(c[id], 0.0, 1.0); o.uv = float2(c[id].x * 0.5 + 0.5, 0.5 - c[id].y * 0.5); return o; }\n"
+   "float4 ps_red(VO i) : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }\n"
+   "Texture2D t : register(t0); SamplerState s : register(s0);\n"
+   "float4 ps_tex(VO i) : SV_Target { return t.Sample(s, i.uv); }\n";
+
+static ID3D11VertexShader *vs_tri, *vs_quad;
+static ID3D11PixelShader *ps_red, *ps_tex;
+
+static int
+compile(PFN_D3DCOMPILE fn, const char *entry, const char *target, ID3DBlob **code)
+{
+   ID3DBlob *err = NULL;
+   HRESULT hr = fn(hlsl, sizeof(hlsl) - 1, "rsid3d11draw", NULL, NULL, entry, target, 0, 0, code, &err);
+   if (FAILED(hr)) {
+      out("FAIL D3DCompile %s: 0x%08lx %s\n", entry, (unsigned long)hr,
+          err ? (const char *)ID3D10Blob_GetBufferPointer(err) : "");
+      return 1;
+   }
+   return 0;
+}
+
+static int
+create_shaders(void)
+{
+   STEP("load d3dcompiler_47.dll");
+   HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+   PFN_D3DCOMPILE fn = dc ? (PFN_D3DCOMPILE)(void *)GetProcAddress(dc, "D3DCompile") : NULL;
+   if (!fn) {
+      out("FAIL no D3DCompile in d3dcompiler_47.dll\n");
+      return 1;
+   }
+   ID3DBlob *b;
+   STEP("compile + create shaders");
+   if (compile(fn, "vs_tri", "vs_4_0", &b) ||
+       FAILED(ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &vs_tri)))
+      return 1;
+   if (compile(fn, "vs_quad", "vs_4_0", &b) ||
+       FAILED(ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &vs_quad)))
+      return 1;
+   if (compile(fn, "ps_red", "ps_4_0", &b) ||
+       FAILED(ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_red)))
+      return 1;
+   if (compile(fn, "ps_tex", "ps_4_0", &b) ||
+       FAILED(ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_tex)))
+      return 1;
+   return 0;
+}
+
+/* ---- offscreen target ---- */
+
+static ID3D11Texture2D *rt, *staging;
+static ID3D11RenderTargetView *rtv;
+
+static int
+create_target(void)
+{
+   D3D11_TEXTURE2D_DESC td = {
+      .Width = 64, .Height = 64, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+      .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET,
+   };
+   TRY("CreateTexture2D(rt)", ID3D11Device_CreateTexture2D(dev, &td, NULL, &rt));
+   td.Usage = D3D11_USAGE_STAGING;
+   td.BindFlags = 0;
+   td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+   TRY("CreateTexture2D(staging)", ID3D11Device_CreateTexture2D(dev, &td, NULL, &staging));
+   TRY("CreateRenderTargetView", ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)rt, NULL, &rtv));
+
+   ID3D11RasterizerState *rs;
+   D3D11_RASTERIZER_DESC rd = {.FillMode = D3D11_FILL_SOLID, .CullMode = D3D11_CULL_NONE, .DepthClipEnable = TRUE};
+   TRY("CreateRasterizerState", ID3D11Device_CreateRasterizerState(dev, &rd, &rs));
+   ID3D11DeviceContext_RSSetState(imm, rs);
+   ID3D11DeviceContext_IASetPrimitiveTopology(imm, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   ID3D11DeviceContext_IASetInputLayout(imm, NULL);
+   return 0;
+}
+
+static void
+bind_target(ID3D11RenderTargetView *v, unsigned w, unsigned h)
+{
+   D3D11_VIEWPORT vp = {0, 0, (float)w, (float)h, 0, 1};
+   ID3D11DeviceContext_RSSetViewports(imm, 1, &vp);
+   ID3D11DeviceContext_OMSetRenderTargets(imm, 1, &v, NULL);
+}
+
+/* Reads the 64x64 target; fills px[64*64] as 0xAABBGGRR. */
+static int
+readback(uint32_t *px)
+{
+   D3D11_MAPPED_SUBRESOURCE m;
+   ID3D11DeviceContext_CopyResource(imm, (ID3D11Resource *)staging, (ID3D11Resource *)rt);
+   TRY("Map(staging)", ID3D11DeviceContext_Map(imm, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &m));
+   for (unsigned y = 0; y < 64; y++)
+      memcpy(px + y * 64, (const char *)m.pData + y * m.RowPitch, 64 * 4);
+   ID3D11DeviceContext_Unmap(imm, (ID3D11Resource *)staging, 0);
+   return 0;
+}
+
+static int
+expect(const uint32_t *px, unsigned x, unsigned y, uint32_t want, const char *what)
+{
+   uint32_t got = px[y * 64 + x];
+   for (unsigned c = 0; c < 32; c += 8) {
+      int d = (int)((got >> c) & 0xff) - (int)((want >> c) & 0xff);
+      if (d < -2 || d > 2) {
+         out("FAIL %s: pixel (%u,%u) = %08x, expected %08x\n", what, x, y, got, want);
+         return 1;
+      }
+   }
+   return 0;
+}
+
+static const float clear_blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+
+static void
+draw_tri(ID3D11RenderTargetView *v, unsigned w, unsigned h, const float *clear)
+{
+   bind_target(v, w, h);
+   ID3D11DeviceContext_ClearRenderTargetView(imm, v, clear);
+   ID3D11DeviceContext_VSSetShader(imm, vs_tri, NULL, 0);
+   ID3D11DeviceContext_PSSetShader(imm, ps_red, NULL, 0);
+   ID3D11DeviceContext_Draw(imm, 3, 0);
+}
+
+static int
+test_tri(void)
+{
+   uint32_t px[64 * 64];
+   STEP("tri: draw");
+   draw_tri(rtv, 64, 64, clear_blue);
+   if (readback(px))
+      return 1;
+   int f = expect(px, 32, 32, 0xff0000ff, "tri inside") | expect(px, 32, 50, 0xff0000ff, "tri lower") |
+           expect(px, 1, 1, 0xffff0000, "tri outside") | expect(px, 62, 2, 0xffff0000, "tri outside");
+   out("tri: %s\n", f ? "FAIL" : "ok");
+   return f;
+}
+
+static int
+test_quad(void)
+{
+   uint32_t px[64 * 64];
+   const uint32_t texels[4] = {0xff0000ff, 0xff00ff00, 0xffff0000, 0xffffffff}; /* red green / blue white */
+   D3D11_TEXTURE2D_DESC td = {
+      .Width = 2, .Height = 2, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+      .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_IMMUTABLE, .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+   };
+   D3D11_SUBRESOURCE_DATA init = {texels, 8, 0};
+   ID3D11Texture2D *tex;
+   ID3D11ShaderResourceView *srv;
+   ID3D11SamplerState *smp;
+   D3D11_SAMPLER_DESC sd = {
+      .Filter = D3D11_FILTER_MIN_MAG_MIP_POINT, .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
+      .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+      .ComparisonFunc = D3D11_COMPARISON_NEVER, .MaxLOD = D3D11_FLOAT32_MAX,
+   };
+   TRY("quad: texture", ID3D11Device_CreateTexture2D(dev, &td, &init, &tex));
+   TRY("quad: SRV", ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)tex, NULL, &srv));
+   TRY("quad: sampler", ID3D11Device_CreateSamplerState(dev, &sd, &smp));
+   STEP("quad: draw");
+   bind_target(rtv, 64, 64);
+   ID3D11DeviceContext_ClearRenderTargetView(imm, rtv, clear_blue);
+   ID3D11DeviceContext_VSSetShader(imm, vs_quad, NULL, 0);
+   ID3D11DeviceContext_PSSetShader(imm, ps_tex, NULL, 0);
+   ID3D11DeviceContext_PSSetShaderResources(imm, 0, 1, &srv);
+   ID3D11DeviceContext_PSSetSamplers(imm, 0, 1, &smp);
+   ID3D11DeviceContext_Draw(imm, 6, 0);
+   if (readback(px))
+      return 1;
+   int f = expect(px, 16, 16, texels[0], "quad top-left") | expect(px, 48, 16, texels[1], "quad top-right") |
+           expect(px, 16, 48, texels[2], "quad bottom-left") | expect(px, 48, 48, texels[3], "quad bottom-right");
+   ID3D11ShaderResourceView *none = NULL;
+   ID3D11DeviceContext_PSSetShaderResources(imm, 0, 1, &none);
+   ID3D11ShaderResourceView_Release(srv);
+   ID3D11SamplerState_Release(smp);
+   ID3D11Texture2D_Release(tex);
+   out("quad: %s\n", f ? "FAIL" : "ok");
+   return f;
+}
+
+/* ---- swapchain loop ---- */
+
+static IDXGISwapChain1 *swap;
+static ID3D11RenderTargetView *bb_rtv;
+
+static int
+create_swapchain(void)
+{
+   STEP("hidden window");
+   WNDCLASSW wc = {.lpfnWndProc = DefWindowProcW, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"rsid3d11draw"};
+   RegisterClassW(&wc);
+   HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"rsid3d11draw", WS_OVERLAPPEDWINDOW, 0, 0, 256, 256, NULL, NULL,
+                               wc.hInstance, NULL);
+   if (!hwnd) {
+      out("FAIL CreateWindow\n");
+      return 1;
+   }
+   DXGI_SWAP_CHAIN_DESC1 sd = {
+      .Width = 256, .Height = 256, .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = {1, 0},
+      .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 2,
+      .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+   };
+   STEP("swapchain (flip model)");
+   HRESULT hr = IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)dev, hwnd, &sd, NULL, NULL, &swap);
+   if (FAILED(hr)) {
+      out("flip model refused 0x%08lx, trying the blt model\n", (unsigned long)hr);
+      sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+      sd.BufferCount = 1;
+      TRY("swapchain (blt model)",
+          IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)dev, hwnd, &sd, NULL, NULL, &swap));
+   }
+   out("swapchain: %s\n", sd.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD ? "flip discard" : "blt discard");
+   ID3D11Texture2D *bb;
+   TRY("back buffer", IDXGISwapChain1_GetBuffer(swap, 0, &IID_ID3D11Texture2D, (void **)&bb));
+   TRY("back buffer RTV", ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)bb, NULL, &bb_rtv));
+   ID3D11Texture2D_Release(bb);
+   return 0;
+}
+
+static int
+device_ok(const char *where, HRESULT present_hr)
+{
+   HRESULT r = ID3D11Device_GetDeviceRemovedReason(dev);
+   if (FAILED(r) || present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET ||
+       present_hr == DXGI_ERROR_DEVICE_HUNG) {
+      out("FAIL %s: device removed, reason 0x%08lx, Present 0x%08lx\n", where, (unsigned long)r,
+          (unsigned long)present_hr);
+      return 0;
+   }
+   return 1;
+}
+
+/* One frame: clear (color cycles with the frame) + triangle + Present. */
+static HRESULT
+frame(unsigned n)
+{
+   float c[4] = {(n % 64) / 64.0f, (n % 128) / 128.0f, 0.5f, 1.0f};
+   draw_tri(bb_rtv, 256, 256, c);
+   HRESULT hr = IDXGISwapChain1_Present(swap, 0, 0);
+   PROGRESS();
+   if ((n & 63) == 0) {
+      MSG msg;
+      while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+         DispatchMessageW(&msg);
+   }
+   return hr;
+}
+
+static int
+run_frames(unsigned count, unsigned seconds)
+{
+   LARGE_INTEGER f, t0, t, last;
+   unsigned n = 0, last_n = 0, occluded = 0;
+   QueryPerformanceFrequency(&f);
+   QueryPerformanceCounter(&t0);
+   last = t0;
+   STEP(seconds ? "soak" : "frames");
+   for (;;) {
+      HRESULT hr = frame(n);
+      if (hr == DXGI_STATUS_OCCLUDED)
+         occluded++;
+      else if (FAILED(hr) && !device_ok("Present", hr))
+         return 1;
+      else if (FAILED(hr)) {
+         out("FAIL Present 0x%08lx at frame %u\n", (unsigned long)hr, n);
+         return 1;
+      }
+      n++;
+      if (!device_ok("frame", S_OK))
+         return 1;
+      if (n % 500 == 0) {
+         uint32_t px[64 * 64];
+         draw_tri(rtv, 64, 64, clear_blue);
+         if (readback(px) || expect(px, 32, 32, 0xff0000ff, "frame check") || expect(px, 1, 1, 0xffff0000, "frame check"))
+            return 1;
+      }
+      QueryPerformanceCounter(&t);
+      double el = (double)(t.QuadPart - t0.QuadPart) / f.QuadPart;
+      if (seconds && (double)(t.QuadPart - last.QuadPart) / f.QuadPart >= 10.0) {
+         out("  soak %.0f s: %u frames, %.1f fps (last 10 s)\n", el, n,
+             (n - last_n) / ((double)(t.QuadPart - last.QuadPart) / f.QuadPart));
+         last = t;
+         last_n = n;
+      }
+      if ((!seconds && n >= count) || (seconds && el >= seconds)) {
+         out("%s: %u frames in %.1f s, %.1f fps, %u occluded presents\n", seconds ? "soak" : "frames", n, el,
+             n / el, occluded);
+         return 0;
+      }
+   }
+}
+
+int
+main(int argc, char **argv)
+{
+   const char *mode = argc > 1 ? argv[1] : "all";
+   unsigned arg = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 0) : 0;
+   int all = !strcmp(mode, "all"), fails = 0;
+
+   vlog = fopen("rsid3d11draw.txt", "w");
+   g_progress = GetTickCount64();
+   AddVectoredExceptionHandler(1, on_exception);
+   CreateThread(NULL, 0, watchdog, NULL, 0, NULL);
+
+   if (create_device() || create_shaders() || create_target()) {
+      out("rsid3d11draw: FAIL\n");
+      return 1;
+   }
+   if (all || !strcmp(mode, "tri"))
+      fails += test_tri();
+   if (all || !strcmp(mode, "quad"))
+      fails += test_quad();
+   if (all || !strcmp(mode, "frames") || !strcmp(mode, "soak")) {
+      if (create_swapchain()) {
+         out("rsid3d11draw: FAIL\n");
+         return 1;
+      }
+      if (all || !strcmp(mode, "frames"))
+         fails += run_frames(arg && !all ? arg : 2000, 0);
+      if (all || !strcmp(mode, "soak"))
+         fails += run_frames(0, arg && !all ? arg : 60);
+   }
+
+   STEP("teardown");
+   ID3D11DeviceContext_ClearState(imm);
+   ID3D11DeviceContext_Flush(imm);
+   if (swap) {
+      ID3D11RenderTargetView_Release(bb_rtv);
+      IDXGISwapChain1_Release(swap);
+   }
+   ID3D11RenderTargetView_Release(rtv);
+   ID3D11Texture2D_Release(staging);
+   ID3D11Texture2D_Release(rt);
+   ID3D11VertexShader_Release(vs_tri);
+   ID3D11VertexShader_Release(vs_quad);
+   ID3D11PixelShader_Release(ps_red);
+   ID3D11PixelShader_Release(ps_tex);
+   ID3D11DeviceContext_Release(imm);
+   ID3D11Device_Release(dev);
+   IDXGIAdapter1_Release(adapter);
+   IDXGIFactory2_Release(factory);
+   out("teardown: ok\n");
+   out("rsid3d11draw: %s (%d failing parts)\n", fails ? "FAIL" : "PASS", fails);
+   return fails ? 1 : 0;
+}

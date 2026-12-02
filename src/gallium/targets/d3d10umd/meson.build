@@ -65,3 +65,12 @@ if with_radeonsi_wddm
     build_by_default : false,
   )
 endif
+if with_radeonsi_wddm
+  # D3D11 draws, a swapchain frame loop and a soak (toward DWM): rsid3d11draw.exe
+  executable(
+    'rsid3d11draw',
+    files('tests/rsi_d3d11_draw.c'),
+    link_args : ['d3d11.lib', 'dxgi.lib', 'dxguid.lib', 'psapi.lib', 'user32.lib'],
+    build_by_default : false,
+  )
+endif
