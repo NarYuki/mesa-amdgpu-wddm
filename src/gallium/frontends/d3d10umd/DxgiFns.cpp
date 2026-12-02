@@ -176,7 +176,14 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
     * 2026-12-02) and pfnPresentCb still returns S_OK, so the window stayed empty. Those go to the window by GDI
     * until redirected presents work; composition and flip-model presents (no window) take the runtime path. */
    const D3DKMT_PRESENT *kmt_present = (const D3DKMT_PRESENT *)pPresentData->pDXGIContext;
-   const bool to_window = kmt_present && kmt_present->hWindow != NULL;
+   /* D3D10UMD_WINDOW_PRESENT=runtime: the runtime path for these too (to try redirected presents). */
+   static int window_by_runtime = -1;
+   if (window_by_runtime < 0) {
+      char v[16];
+      DWORD n = GetEnvironmentVariableA("D3D10UMD_WINDOW_PRESENT", v, sizeof v);
+      window_by_runtime = n && n < sizeof v && !strcmp(v, "runtime");
+   }
+   const bool to_window = kmt_present && kmt_present->hWindow != NULL && !window_by_runtime;
    if (!screen->flush_frontbuffer && pSrcResource && pSrcResource->resource && WddmSurfacesEnabled(device) && !to_window) {
       HRESULT hr = WddmPresent(device, pSrcResource, CastResource(pPresentData->hDstResource),
                                pPresentData->pDXGIContext, pPresentData->Flags.Value);
