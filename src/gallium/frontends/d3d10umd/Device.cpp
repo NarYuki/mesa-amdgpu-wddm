@@ -41,6 +41,7 @@
 #include "Shader.h"
 #include "State.h"
 #include "Format.h"
+#include "util/os_time.h"
 
 #include "Debug.h"
 
@@ -436,12 +437,24 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
     * another process that the runtime lets read a shared surface then reads finished pixels.
     * (c) 2026 the ps4-uefi authors, MIT. */
    if (!pipe->screen->flush_frontbuffer) {
+      Device *pDev = CastDevice(hDevice);
+      pDev->stats.flushes++;
+      /* Only when a shared surface (another process may read it next) was written since the
+       * last finished point: other Flushes are plain submissions, no CPU stall. */
+      if (!pDev->sharedDirty) {
+         pipe->flush(pipe, NULL, 0);
+         return;
+      }
+      const int64_t t0 = os_time_get_nano();
       struct pipe_fence_handle *fence = NULL;
       pipe->flush(pipe, &fence, 0);
       if (fence) {
          pipe->screen->fence_finish(pipe->screen, NULL, fence, 2000ull * 1000 * 1000);
          pipe->screen->fence_reference(pipe->screen, &fence, NULL);
       }
+      pDev->sharedDirty = FALSE;
+      pDev->stats.flushWaits++;
+      pDev->stats.waitTicks += os_time_get_nano() - t0;
       return;
    }
 #endif

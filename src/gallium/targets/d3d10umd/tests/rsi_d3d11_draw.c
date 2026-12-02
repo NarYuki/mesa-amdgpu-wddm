@@ -1445,6 +1445,15 @@ main(int argc, char **argv)
    }
 
    vlog = fopen(g_log_path, "w");
+   /* The UMD's own trace next to the log (screen: which resources became runtime surfaces). */
+   if (!strcmp(mode, "screen") && !GetEnvironmentVariableA("D3D10UMD_TRACE", NULL, 0)) {
+      char t[MAX_PATH];
+      snprintf(t, sizeof t, "%s", g_log_path);
+      char *dot = strrchr(t, '.');
+      if (dot)
+         strcpy(dot, "-umd.txt");
+      SetEnvironmentVariableA("D3D10UMD_TRACE", t);
+   }
    g_main_thread = GetCurrentThreadId();
    g_progress = GetTickCount64();
    AddVectoredExceptionHandler(1, on_exception);

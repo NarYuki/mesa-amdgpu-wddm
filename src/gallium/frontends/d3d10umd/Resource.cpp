@@ -327,7 +327,13 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
             pipe_resource_reference(&pResource->resource, pResource->wddmSurface);
          else
             DebugPrintf("%s: runtime surface failed %08lx, private resource instead\n", __func__, hr);
-      } else if (shared || primary) {
+      }
+      if (pCreateResource->MiscFlags || (pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) || primary) {
+         DebugPrintf("CreateResource %ux%u %s bind 0x%x misc 0x%x primary %u -> %s\n", templat.width0, templat.height0,
+                     util_format_short_name(templat.format), pCreateResource->BindFlags, pCreateResource->MiscFlags,
+                     primary, pResource->wddmSurface ? "runtime surface" : "private");
+      }
+      if (0) {
          DebugPrintf("%s: %s resource %ux%u %s kept private (no runtime surface for it)\n", __func__,
                      primary ? "primary" : "shared", templat.width0, templat.height0,
                      util_format_short_name(templat.format));
@@ -343,6 +349,14 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    }
 
    pResource->writeVersion = 1;
+#ifdef D3D10UMD_HW_SCREEN
+   if (pResource->buffer && (pCreateResource->BindFlags & D3D10_DDI_BIND_CONSTANT_BUFFER) &&
+       !pipe->screen->flush_frontbuffer) {
+      pResource->cbShadow = calloc(1, templat.width0);
+      if (pResource->cbShadow && pCreateResource->pInitialDataUP)
+         memcpy(pResource->cbShadow, pCreateResource->pInitialDataUP[0].pSysMem, templat.width0);
+   }
+#endif
    pResource->NumSubResources = pCreateResource->MipLevels * pCreateResource->ArraySize;
    pResource->transfers = (struct pipe_transfer **)calloc(pResource->NumSubResources,
                                                           sizeof *pResource->transfers);
@@ -506,6 +520,8 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
       }
    }
    free(pResource->transfers);
+   free(pResource->cbShadow);
+   pResource->cbShadow = NULL;
 
 #ifdef D3D10UMD_HW_SCREEN
    if (pResource->wddmSurface || pResource->wddmVa)
@@ -597,6 +613,8 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
    }
 
    pMappedSubResource->pData = map;
+   if (pResource->cbShadow && (usage & PIPE_MAP_WRITE))
+      pResource->cbMapped = map;
    pMappedSubResource->RowPitch = pResource->transfers[SubResource]->stride;
    pMappedSubResource->DepthPitch = pResource->transfers[SubResource]->layer_stride;
 }
@@ -624,6 +642,10 @@ ResourceUnmap(D3D10DDI_HDEVICE hDevice,      // IN
 
    assert(SubResource < pResource->NumSubResources);
    pResource->writeVersion++;
+   if (pResource->cbShadow && pResource->cbMapped) {
+      memcpy(pResource->cbShadow, pResource->cbMapped, pResource->resource->width0);
+      pResource->cbMapped = NULL;
+   }
 
    if (pResource->transfers[SubResource]) {
       if (pResource->buffer) {
@@ -719,6 +741,10 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
    Resource *pSrcResource = CastResource(hSrcResource);
    struct pipe_resource *dst_resource = pDstResource->resource;
    pDstResource->writeVersion++;
+   if (pDstResource->wddmShared)
+      pDevice->sharedDirty = TRUE;
+   free(pDstResource->cbShadow); /* written by the GPU: the CPU copy is stale */
+   pDstResource->cbShadow = NULL;
    struct pipe_resource *src_resource = pSrcResource->resource;
    bool compatible;
 
@@ -789,6 +815,10 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
       return;
    }
    CastResource(hDstResource)->writeVersion++;
+   if (CastResource(hDstResource)->wddmShared)
+      pDevice->sharedDirty = TRUE;
+   free(CastResource(hDstResource)->cbShadow);
+   CastResource(hDstResource)->cbShadow = NULL;
 
    struct pipe_context *pipe = pDevice->pipe;
    Resource *pDstResource = CastResource(hDstResource);
@@ -935,6 +965,14 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
    Resource *pDstResource = CastResource(hDstResource);
    struct pipe_resource *dst_resource = pDstResource->resource;
    pDstResource->writeVersion++;
+   if (pDstResource->wddmShared)
+      pDevice->sharedDirty = TRUE;
+   if (pDstResource->cbShadow) {
+      const unsigned x = pDstBox ? pDstBox->left : 0;
+      const unsigned w = pDstBox ? pDstBox->right - pDstBox->left : dst_resource->width0;
+      if (x + w <= dst_resource->width0)
+         memcpy((uint8_t *)pDstResource->cbShadow + x, pSysMemUP, w);
+   }
 
    unsigned level;
    struct pipe_box box;

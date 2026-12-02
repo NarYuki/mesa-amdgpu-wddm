@@ -7,6 +7,7 @@
  * WDDM2 winsys reads; the blob parser itself is shared (radv_wddm2_caps.c).
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "amdgpu_wddm_winsys.h"
@@ -83,6 +84,7 @@ amdgpu_wddm_winsys_destroy(struct radeon_winsys *rws)
 {
    struct amdgpu_wddm_winsys *ws = amdgpu_wddm_winsys(rws);
 
+   amdgpu_wddm_bo_cache_flush(ws);
    if (ws->addrlib)
       ac_addrlib_destroy(ws->addrlib);
    if (ws->paging_queue) {
@@ -229,6 +231,10 @@ amdgpu_wddm_winsys_create(const struct amdgpu_wddm_adapter *adapter,
    ws->base.query_value = amdgpu_wddm_query_value;
    ws->base.read_registers = amdgpu_wddm_read_registers;
    ws->base.pin_threads_to_L3_cache = amdgpu_wddm_pin_threads_to_L3_cache;
+   simple_mtx_init(&ws->cache_mtx, mtx_plain);
+   ws->cache_max = 128; /* AMDGPU_WDDM_NO_BO_CACHE=1 turns it off */
+   if (getenv("AMDGPU_WDDM_NO_BO_CACHE"))
+      ws->cache_max = 0;
    amdgpu_wddm_bo_init_functions(ws);
    amdgpu_wddm_cs_init_functions(ws);
    amdgpu_wddm_surface_init_functions(ws);

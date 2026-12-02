@@ -6,6 +6,7 @@
 #define AMDGPU_WDDM_WINSYS_H
 
 #include "winsys/radeon_winsys.h"
+#include "util/simple_mtx.h"
 
 #include "amdgpu_wddm_public.h"
 #include "amdgpu_wddm_kmt.h"
@@ -38,6 +39,14 @@ struct amdgpu_wddm_winsys {
    uint64_t *paging_fence_cpu;
 
    uint64_t va_top; /* end of the general heap */
+
+   /* Freed BOs kept for reuse (amdgpu_wddm_bo.c): radeonsi reallocates a buffer on every
+    * DISCARD map of a busy buffer, and a kernel allocation + VA map + residency wait per discard,
+    * plus a CPU wait for the old BO's fence, made D3D (DWM) crawl. Off when cache_max is 0. */
+   simple_mtx_t cache_mtx;
+   struct amdgpu_wddm_bo *cache[128];
+   unsigned cache_n, cache_max;
+   uint64_t cache_bytes;
    bool vram_cpu_refused; /* KMD refused CPU-visible VRAM once: mappable BOs go to GTT */
 };
 
@@ -77,6 +86,8 @@ struct amdgpu_wddm_bo {
    struct radeon_bo_metadata md;
    struct amdgpu_wddm_fence *last_fence; /* last submit that used this BO */
    bool imported;                        /* allocation and VA belong to someone else */
+   enum radeon_bo_domain req_domain;     /* the domain asked for (cache key) */
+   int64_t cached_at;                    /* os_time_get_nano() when it entered the cache */
    uint32_t cs_id, cs_index;             /* lookup cache: index in the CS with that id */
 };
 
@@ -95,6 +106,7 @@ void amdgpu_wddm_fill_alloc_blob(struct bc250_alloc_blob *blob, uint64_t size, u
                                  enum radeon_bo_domain domain, enum radeon_bo_flag flags);
 uint32_t amdgpu_wddm_bo_handle(struct pb_buffer_lean *buf);
 void amdgpu_wddm_cs_flush_for_map(struct radeon_cmdbuf *rcs);
+void amdgpu_wddm_bo_cache_flush(struct amdgpu_wddm_winsys *ws);
 void amdgpu_wddm_bo_init_functions(struct amdgpu_wddm_winsys *ws);
 void amdgpu_wddm_cs_init_functions(struct amdgpu_wddm_winsys *ws);
 void amdgpu_wddm_surface_init_functions(struct amdgpu_wddm_winsys *ws);

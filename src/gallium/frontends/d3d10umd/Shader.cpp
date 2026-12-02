@@ -177,7 +177,14 @@ UpdateConstantBuffer0(Device *pDevice)
       struct pipe_resource *src = r ? r->resource : NULL;
       struct pipe_constant_buffer cb;
       memset(&cb, 0, sizeof cb);
-      if (src && pipe->const_uploader) {
+      if (src && r->cbShadow) {
+         /* The common case: radeonsi uploads user constants with a memcpy into its own buffer. */
+         cb.user_buffer = r->cbShadow;
+         cb.buffer_size = src->width0;
+         pipe->set_constant_buffer(pipe, (mesa_shader_stage)st, 0, &cb);
+         pDevice->stats.cb0Uploads++;
+      } else if (src && pipe->const_uploader) {
+         pDevice->stats.cb0GpuCopies++;
          unsigned offset = 0;
          struct pipe_resource *dst = NULL;
          void *ptr = NULL;

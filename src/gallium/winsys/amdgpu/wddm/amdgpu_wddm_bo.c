@@ -93,7 +93,7 @@ bo_unmap_cpu(struct amdgpu_wddm_bo *bo)
 }
 
 static void
-bo_destroy(struct radeon_winsys *rws, struct pb_buffer_lean *buf)
+bo_destroy_now(struct radeon_winsys *rws, struct pb_buffer_lean *buf)
 {
    struct amdgpu_wddm_bo *bo = wbo(buf);
    struct amdgpu_wddm_winsys *ws = bo->ws;
@@ -125,6 +125,97 @@ bo_destroy(struct radeon_winsys *rws, struct pb_buffer_lean *buf)
    FREE(bo);
 }
 
+#define CACHE_MAX_BO_BYTES   (32ull << 20)
+#define CACHE_MAX_BYTES      (256ull << 20)
+#define CACHE_MAX_AGE_NS     (1000ll * 1000 * 1000)
+
+static bool
+bo_idle(struct amdgpu_wddm_bo *bo)
+{
+   return !bo->last_fence || amdgpu_wddm_fence_wait(bo->ws, bo->last_fence, 0);
+}
+
+/* Frees cached BOs that are idle and older than CACHE_MAX_AGE_NS (or all idle ones with
+ * everything = true). Called with cache_mtx held. */
+static void
+cache_trim(struct amdgpu_wddm_winsys *ws, int64_t now, bool everything)
+{
+   for (unsigned i = 0; i < ws->cache_n;) {
+      struct amdgpu_wddm_bo *bo = ws->cache[i];
+      if ((everything || now - bo->cached_at > CACHE_MAX_AGE_NS) && bo_idle(bo)) {
+         ws->cache[i] = ws->cache[--ws->cache_n];
+         ws->cache_bytes -= bo->base.size;
+         bo_destroy_now(&ws->base, &bo->base);
+      } else {
+         i++;
+      }
+   }
+}
+
+static void
+bo_destroy(struct radeon_winsys *rws, struct pb_buffer_lean *buf)
+{
+   struct amdgpu_wddm_bo *bo = wbo(buf);
+   struct amdgpu_wddm_winsys *ws = bo->ws;
+
+   if (ws->cache_max && !bo->imported && bo->base.size <= CACHE_MAX_BO_BYTES) {
+      const int64_t now = os_time_get_nano();
+      simple_mtx_lock(&ws->cache_mtx);
+      cache_trim(ws, now, false);
+      if (ws->cache_n < ws->cache_max && ws->cache_bytes + bo->base.size <= CACHE_MAX_BYTES) {
+         bo->cached_at = now;
+         bo->cs_id = 0;
+         ws->cache[ws->cache_n++] = bo;
+         ws->cache_bytes += bo->base.size;
+         simple_mtx_unlock(&ws->cache_mtx);
+         return; /* no fence wait: reused only once idle */
+      }
+      simple_mtx_unlock(&ws->cache_mtx);
+   }
+   bo_destroy_now(rws, buf);
+}
+
+void
+amdgpu_wddm_bo_cache_flush(struct amdgpu_wddm_winsys *ws)
+{
+   if (!ws->cache_max)
+      return;
+   simple_mtx_lock(&ws->cache_mtx);
+   while (ws->cache_n) {
+      struct amdgpu_wddm_bo *bo = ws->cache[--ws->cache_n];
+      ws->cache_bytes -= bo->base.size;
+      bo_destroy_now(&ws->base, &bo->base); /* waits for its fence */
+   }
+   simple_mtx_unlock(&ws->cache_mtx);
+}
+
+static struct pb_buffer_lean *
+bo_from_cache(struct amdgpu_wddm_winsys *ws, uint64_t size, unsigned align_log2, enum radeon_bo_domain domain,
+              enum radeon_bo_flag flags)
+{
+   struct amdgpu_wddm_bo *found = NULL;
+   simple_mtx_lock(&ws->cache_mtx);
+   for (unsigned i = 0; i < ws->cache_n; i++) {
+      struct amdgpu_wddm_bo *bo = ws->cache[i];
+      if (bo->base.size == size && bo->req_domain == domain && bo->flags == flags &&
+          bo->base.alignment_log2 >= align_log2 && bo_idle(bo)) {
+         ws->cache[i] = ws->cache[--ws->cache_n];
+         ws->cache_bytes -= bo->base.size;
+         found = bo;
+         break;
+      }
+   }
+   simple_mtx_unlock(&ws->cache_mtx);
+   if (!found)
+      return NULL;
+   amdgpu_wddm_fence_ref(&found->last_fence, NULL);
+   pipe_reference_init(&found->base.reference, 1);
+   memset(&found->md, 0, sizeof(found->md));
+   if ((flags & RADEON_FLAG_CLEAR_VRAM) && found->map)
+      memset(found->map, 0, size);
+   return &found->base;
+}
+
 static struct pb_buffer_lean *
 bo_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment,
           enum radeon_bo_domain domain, enum radeon_bo_flag flags)
@@ -141,6 +232,15 @@ bo_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment,
    if ((domain & RADEON_DOMAIN_VRAM) && size >= 0x10000)
       align = MAX2(align, 0x10000);
    size = align64(size, align);
+   /* Power-of-two sizes up to 1 MiB, so freed buffers fit the next request (the cache). */
+   if (ws->cache_max && size <= (1ull << 20))
+      size = util_next_power_of_two64(size);
+   const enum radeon_bo_domain req_domain = domain;
+   if (ws->cache_max) {
+      struct pb_buffer_lean *hit = bo_from_cache(ws, size, util_logbase2(align), domain, flags);
+      if (hit)
+         return hit;
+   }
 
    struct amdgpu_wddm_bo *bo = CALLOC_STRUCT(amdgpu_wddm_bo);
    if (!bo)
@@ -152,6 +252,7 @@ bo_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment,
    bo->ws = ws;
    bo->initial_domain = domain;
    bo->flags = flags;
+   bo->req_domain = req_domain;
 
    /* Mappable VRAM: see the CreateAllocation2 fallback below. */
    bool mappable_vram = (domain & RADEON_DOMAIN_VRAM) && !(flags & RADEON_FLAG_NO_CPU_ACCESS);

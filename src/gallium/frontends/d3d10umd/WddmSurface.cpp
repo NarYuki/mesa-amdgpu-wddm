@@ -179,6 +179,8 @@ MapAndImport(Device *device, Resource *res, D3DKMT_HANDLE allocation, const Lb7a
    if (!tex)
       return E_OUTOFMEMORY;
 
+   if (res->wddmShared && device->numSharedTextures < ARRAY_SIZE(device->sharedTextures))
+      device->sharedTextures[device->numSharedTextures++] = tex;
    res->wddmAllocation = allocation;
    res->wddmVa = map.VirtualAddress;
    res->wddmBytes = bytes;
@@ -227,6 +229,7 @@ WddmCreateSurface(Device *device, Resource *res, const struct pipe_resource *tem
    if (FAILED(hr))
       return hr;
    res->wddmOwned = TRUE;
+   res->wddmShared = shared;
    res->wddmPitch = lb.pitch;
    hr = MapAndImport(device, res, info.hAllocation, lb, templ->format, templ);
    if (FAILED(hr))
@@ -254,6 +257,7 @@ WddmOpenSurface(Device *device, Resource *res, const D3D10DDIARG_OPENRESOURCE *o
    res->Format = dxgi;
    res->MipLevels = 1;
    res->wddmOwned = FALSE;
+   res->wddmShared = TRUE;
    res->wddmPitch = lb.pitch;
    HRESULT hr = MapAndImport(device, res, oi.hAllocation, lb, format, NULL);
    DebugPrintf("wddm-surface: OpenResource %ux%u alloc %x: %08lx\n", lb.width, lb.height, oi.hAllocation, hr);
@@ -263,6 +267,11 @@ WddmOpenSurface(Device *device, Resource *res, const D3D10DDIARG_OPENRESOURCE *o
 void
 WddmReleaseSurface(Device *device, Resource *res)
 {
+   for (unsigned i = 0; i < device->numSharedTextures; i++)
+      if (device->sharedTextures[i] == res->wddmSurface) {
+         device->sharedTextures[i] = device->sharedTextures[--device->numSharedTextures];
+         break;
+      }
    pipe_resource_reference(&res->wddmSurface, NULL);
    /* The runtime destroys the allocations of its resource (pfnDeallocateCb is for allocations
     * made without a runtime resource); only the VA mapping is ours to free. */
@@ -311,10 +320,24 @@ WddmPresent(Device *device, Resource *src, Resource *dst, void *dxgi_context)
    }
 
    /* The KMD's present reads the allocation on its own engine: finish the GPU work first. */
+   const int64_t t0 = os_time_get_nano();
    struct pipe_fence_handle *fence = NULL;
    pipe->flush(pipe, &fence, 0);
    bool done = !fence || pipe->screen->fence_finish(pipe->screen, NULL, fence, 2000ull * 1000 * 1000);
    pipe->screen->fence_reference(pipe->screen, &fence, NULL);
+   device->stats.presentCopyTicks += os_time_get_nano() - t0;
+   device->sharedDirty = FALSE; /* everything submitted so far is finished */
+   if (++device->stats.presents % 300 == 0) {
+      const double n = 300.0;
+      DebugPrintf("perf: last 300 presents: per frame %.1f draws, %.1f flushes (%.2f waited), cb0 %.1f memcpy / %.1f gpu "
+                  "copies, %.2f ms waiting in Flush, %.2f ms present blit+wait\n",
+                  device->stats.draws / n, device->stats.flushes / n, device->stats.flushWaits / n,
+                  device->stats.cb0Uploads / n, device->stats.cb0GpuCopies / n, device->stats.waitTicks / n / 1e6,
+                  device->stats.presentCopyTicks / n / 1e6);
+      const UINT64 presents = device->stats.presents;
+      memset(&device->stats, 0, sizeof device->stats);
+      device->stats.presents = presents;
+   }
    if (!done)
       return DXGI_ERROR_DEVICE_HUNG;
 

@@ -110,6 +110,15 @@ struct Device
    struct pipe_resource *cb0Relayed[MESA_SHADER_STAGES];
    UINT64 cb0Version[MESA_SHADER_STAGES];
    BOOL cb0Dirty;
+   /* Flush waits for the GPU only when a shared surface was written since the last Flush
+    * (WddmSurface.cpp keeps the list); per-frame counters for the trace. */
+   struct pipe_resource *sharedTextures[64];
+   unsigned numSharedTextures;
+   BOOL sharedDirty;
+   struct {
+      UINT64 draws, flushes, flushWaits, cb0Uploads, cb0GpuCopies, presents;
+      UINT64 waitTicks, presentCopyTicks;
+   } stats;
 
    D3DDDI_DEVICECALLBACKS KTCallbacks;
    D3D10DDI_CORELAYER_DEVICECALLBACKS UMCallbacks;
@@ -187,8 +196,14 @@ struct Resource
    UINT64 wddmVa, wddmBytes;
    UINT wddmPitch;
    BOOL wddmOwned;
+   BOOL wddmShared; /* shared (created MISC_SHARED or opened): Flush must finish writes to it */
    struct pipe_resource *wddmSurface;
    UINT64 writeVersion; /* bumped by every write path; Shader.cpp's constant buffer 0 relay */
+   /* Hardware screens: a CPU copy of a constant buffer's contents (kept by UpdateSubresource,
+    * Map/Unmap and the initial data; dropped by a GPU write), so constant buffer 0 can be uploaded
+    * with a memcpy instead of a GPU copy per change. */
+   void *cbShadow;
+   void *cbMapped; /* the pointer of an outstanding write map, copied into cbShadow at Unmap */
    DXGI_FORMAT Format;
    UINT MipLevels;
    UINT NumSubResources;

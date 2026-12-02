@@ -106,6 +106,13 @@ ResolveState(Device *pDevice)
    }
 #ifdef D3D10UMD_HW_SCREEN
    UpdateConstantBuffer0(pDevice);
+   pDevice->stats.draws++;
+   if (!pDevice->sharedDirty && pDevice->numSharedTextures) {
+      for (unsigned i = 0; i < pDevice->fb.nr_cbufs; i++)
+         for (unsigned j = 0; j < pDevice->numSharedTextures; j++)
+            if (pDevice->fb.cbufs[i].texture == pDevice->sharedTextures[j])
+               pDevice->sharedDirty = TRUE;
+   }
 #endif
    const BOOL velems_changed = pDevice->velems_changed;
    update_velems(pDevice);

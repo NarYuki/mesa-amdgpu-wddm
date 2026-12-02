@@ -187,6 +187,14 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    struct pipe_surface *surface = CastPipeRenderTargetView(hRenderTargetView);
    union pipe_color_union clear_color;
+#ifdef D3D10UMD_HW_SCREEN
+   {
+      Device *pDev = CastDevice(hDevice);
+      for (unsigned j = 0; j < pDev->numSharedTextures; j++)
+         if (surface->texture == pDev->sharedTextures[j])
+            pDev->sharedDirty = TRUE;
+   }
+#endif
 
    /*
     * DX10 always uses float clear color but gallium does not.

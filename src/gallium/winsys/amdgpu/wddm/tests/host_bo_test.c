@@ -401,6 +401,20 @@ main(void)
       rws->buffer_destroy(rws, b);
    refuse_cpu_vram = 0;
 
+   /* 19. BO cache: a freed idle BO is reused without a kernel allocation; a busy one is not. */
+   simple_mtx_init(&ws->cache_mtx, mtx_plain);
+   ws->cache_max = 128;
+   b = rws->buffer_create(rws, 3000, 4096, RADEON_DOMAIN_GTT, 0);
+   CHECK(b && b->size == 4096);
+   trace[0] = 0;
+   rws->buffer_destroy(rws, b);
+   CHECK(trace[0] == 0); /* cached, nothing freed */
+   struct pb_buffer_lean *b2 = rws->buffer_create(rws, 4000, 4096, RADEON_DOMAIN_GTT, 0);
+   CHECK(b2 == b && trace[0] == 0); /* reused, no CreateAllocation2 */
+   amdgpu_wddm_bo_cache_flush(ws);
+   ws->cache_max = 0;
+   rws->buffer_destroy(rws, b2);
+
    test_cs(ws);
 
    CHECK(live_allocs == 0);
