@@ -15201,7 +15201,30 @@ radv_emit_dispatch_packets(struct radv_cmd_buffer *cmd_buffer, const struct radv
       unsigned blocks[3] = {info->blocks[0], info->blocks[1], info->blocks[2]};
       unsigned offsets[3] = {info->offsets[0], info->offsets[1], info->offsets[2]};
 
-      if (info->unaligned) {
+      /* PS4 (Liverpool): a dispatch with PARTIAL_TG_EN does not end on this chip when the partial thread group is
+       * a whole block (the buffer fill of 0x27f0 bytes hung the CP at the next CS_PARTIAL_FLUSH, 2026-12-02) and
+       * loses the tail of the range otherwise (the same shape of dispatch in radeonsi's buffer copy). So here an
+       * unaligned grid runs as whole thread groups: the threads past the end address texels or bytes outside the
+       * bound image or buffer range, which the hardware drops. PS4_PARTIAL_TG=1 emits the partial groups again. */
+      static int liverpool_partial_tg = -1;
+      if (liverpool_partial_tg < 0) {
+         const char *e = getenv("PS4_PARTIAL_TG");
+         liverpool_partial_tg = e && e[0] == '1';
+      }
+      const bool whole_groups = info->unaligned && pdev->info.family == CHIP_LIVERPOOL && !liverpool_partial_tg;
+
+      if (whole_groups) {
+         for (unsigned i = 0; i < 3; ++i) {
+            blocks[i] = DIV_ROUND_UP(blocks[i], cs_block_size[i]);
+            offsets[i] /= cs_block_size[i];
+         }
+         radeon_begin(cs);
+         radeon_set_sh_reg_seq(R_00B81C_COMPUTE_NUM_THREAD_X, 3);
+         radeon_emit(S_00B81C_NUM_THREAD_FULL_GFX6(cs_block_size[0]));
+         radeon_emit(S_00B820_NUM_THREAD_FULL_GFX6(cs_block_size[1]));
+         radeon_emit(S_00B824_NUM_THREAD_FULL(cs_block_size[2]));
+         radeon_end();
+      } else if (info->unaligned) {
          unsigned remainder[3];
 
          /* If aligned, these should be an entire block size,

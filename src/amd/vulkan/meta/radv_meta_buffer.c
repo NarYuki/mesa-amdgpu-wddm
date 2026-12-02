@@ -237,6 +237,11 @@ radv_prefer_compute_or_cp_dma(const struct radv_device *device, uint64_t size, V
    const struct radv_physical_device *pdev = radv_device_physical(device);
    bool use_compute = size >= RADV_BUFFER_OPS_CS_THRESHOLD;
 
+   /* PS4 (Liverpool): the buffer fill and copy shaders are dispatched with a partial thread group, which this
+    * chip's CP microcode does not run correctly (see radv_emit_dispatch_packets): CP DMA does these. */
+   if (pdev->info.family == CHIP_LIVERPOOL)
+      use_compute = false;
+
    if (pdev->info.gfx_level >= GFX10 && pdev->info.has_dedicated_vram) {
       if (!(src_copy_flags & VK_ADDRESS_COPY_DEVICE_LOCAL_BIT_KHR) ||
           !(dst_copy_flags & VK_ADDRESS_COPY_DEVICE_LOCAL_BIT_KHR)) {

@@ -2823,6 +2823,15 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
    pdev->force_64_byte_sampled_image = !pdev->use_fmask && pdev->drirc.debug.force_64_byte_sampled_image;
 
    pdev->use_hiz = !(RADV_DEBUG(instance, NO_HIZ));
+   /* PS4 (Liverpool): the compute shader that initialises HTILE (the masked clear, a read-modify-write of the
+    * buffer) never ends on this chip and the CP then waits at CS_PARTIAL_FLUSH until the reset (DXVK's first
+    * frame, 2026-12-02; IB dump and the KMD's stall line). Until that is understood there is no HiZ here.
+    * PS4_HIZ=1 turns it back on. */
+   if (pdev->info.family == CHIP_LIVERPOOL) {
+      const char *e = getenv("PS4_HIZ");
+      if (!(e && e[0] == '1'))
+         pdev->use_hiz = false;
+   }
 
    if (pdev->info.gfx_level == GFX12) {
       const char *gfx12_hiz_wa_str = pdev->drirc.performance.gfx12_hiz_wa;
