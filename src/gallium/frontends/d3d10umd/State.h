@@ -115,6 +115,7 @@ struct Device
    struct pipe_resource *sharedTextures[64];
    unsigned numSharedTextures;
    BOOL sharedDirty;
+   BOOL windowBridge;   /* WindowBridge.h: this device presents another device's frames to a window */
    struct {
       UINT64 draws, flushes, flushWaits, cb0Uploads, cb0GpuCopies, presents;
       UINT64 waitTicks, presentCopyTicks, presentCbTicks;

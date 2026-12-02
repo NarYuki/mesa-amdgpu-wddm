@@ -55,6 +55,13 @@ d3d10_create_screen(void);
 static HRESULT APIENTRY CloseAdapter(D3D10DDI_HADAPTER hAdapter);
 
 static unsigned long numAdapters = 0;
+#ifdef D3D10UMD_HW_SCREEN
+/* One screen (one winsys, one buffer cache) for every adapter the process opens: resources are then usable across
+ * the devices of the process, which the window bridge needs (WindowBridge.h), and nothing is set up twice. */
+static struct pipe_screen *g_hwScreen;
+static unsigned long g_hwScreenRefs;
+static SRWLOCK g_hwScreenLock = SRWLOCK_INIT;
+#endif
 #if 0
 static unsigned long memdbg_no = 0;
 #endif
@@ -87,8 +94,14 @@ OpenAdapterCommon(__inout D3D10DDIARG_OPENADAPTER *pOpenData)   // IN
    }
 
 #ifdef D3D10UMD_HW_SCREEN
-   pAdaptor->screen = d3d10_create_hw_screen(pOpenData->hRTAdapter.handle,
-                                             pOpenData->pAdapterCallbacks->pfnQueryAdapterInfoCb);
+   AcquireSRWLockExclusive(&g_hwScreenLock);
+   if (!g_hwScreen)
+      g_hwScreen = d3d10_create_hw_screen(pOpenData->hRTAdapter.handle,
+                                          pOpenData->pAdapterCallbacks->pfnQueryAdapterInfoCb);
+   if (g_hwScreen)
+      g_hwScreenRefs++;
+   pAdaptor->screen = g_hwScreen;
+   ReleaseSRWLockExclusive(&g_hwScreenLock);
 #else
    pAdaptor->screen = d3d10_create_screen();
 #endif
@@ -273,7 +286,16 @@ CloseAdapter(D3D10DDI_HADAPTER hAdapter)  // IN
 
    Adapter *pAdapter = CastAdapter(hAdapter);
    struct pipe_screen *screen = pAdapter->screen;
+#ifdef D3D10UMD_HW_SCREEN
+   AcquireSRWLockExclusive(&g_hwScreenLock);
+   if (--g_hwScreenRefs == 0) {
+      g_hwScreen = NULL;
+      screen->destroy(screen);
+   }
+   ReleaseSRWLockExclusive(&g_hwScreenLock);
+#else
    screen->destroy(screen);
+#endif
    free(pAdapter);
 
    --numAdapters;

@@ -39,6 +39,7 @@
 #include "Rasterizer.h"
 #include "Resource.h"
 #include "Shader.h"
+#include "WindowBridge.h"
 #include "State.h"
 #include "Format.h"
 #include "util/os_time.h"
@@ -134,6 +135,9 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    struct pipe_screen *screen = pAdapter->screen;
    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
    pDevice->pipe = pipe;
+#ifdef D3D10UMD_HW_SCREEN
+   pDevice->windowBridge = WindowBridgeCreatingDevice();
+#endif
    pDevice->cso = cso_create_context(pipe, CSO_NO_VBUF);
 
    pDevice->empty_vs = CreateEmptyShader(pDevice, MESA_SHADER_VERTEX);

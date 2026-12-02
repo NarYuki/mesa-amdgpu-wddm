@@ -5,7 +5,7 @@ _files_d3d10umd_hw = []
 _inc_d3d10umd_hw = []
 if with_radeonsi_wddm
   _c_args_d3d10umd += '-DD3D10UMD_HW_SCREEN'
-  _files_d3d10umd_hw = files('WddmSurface.cpp')
+  _files_d3d10umd_hw = files('WddmSurface.cpp', 'WindowBridge.cpp')
   _inc_d3d10umd_hw = [inc_gallium_winsys]
 endif
 
