@@ -301,6 +301,18 @@ static const driOptionDescription si_wddm_driconf[] = {
 #include "driinfo_radeonsi.h"
 };
 
+bool radeonsi_wddm_resource_linear(struct pipe_resource *res, uint64_t *va, unsigned *pitch_bytes)
+{
+   struct si_texture *tex = (struct si_texture *)res;
+
+   if (!res || res->target != PIPE_TEXTURE_2D || res->last_level || res->nr_samples > 1 ||
+       tex->surface.bpe != 4 || !tex->surface.is_linear || !tex->buffer.gpu_address)
+      return false;
+   *va = tex->buffer.gpu_address;
+   *pitch_bytes = tex->surface.u.legacy.level[0].nblk_x * tex->surface.bpe;
+   return true;
+}
+
 struct pipe_screen *radeonsi_screen_create_wddm(const struct amdgpu_wddm_adapter *adapter,
                                                 const struct pipe_screen_config *in_config)
 {

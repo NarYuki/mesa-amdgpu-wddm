@@ -63,6 +63,122 @@
 #include "zink/zink_public.h"
 #endif
 
+#ifdef GALLIUM_RADEONSI_WDDM
+/*
+ * radeonsi on the WDDM winsys (the PS4's Liverpool): the OpenGL driver of that adapter. MIT, the ps4-uefi authors.
+ * The screen is the one d3d10umd makes, without a D3D runtime (the winsys finds the adapter itself). A frame is
+ * presented as the Vulkan driver's WSI presents its own: blitted into a linear texture, which the D3D driver DLL
+ * next to this one takes by its GPU virtual address and shows on the window through a composition swap chain
+ * (frontends/d3d10umd/WindowBridge.h) - no copy through the CPU.
+ */
+#include "amdgpu/wddm/amdgpu_wddm_public.h"
+#include "util/u_inlines.h"
+#include "util/simple_mtx.h"
+#include "util/format/u_format.h"
+
+static bool use_radeonsi_wddm = false;
+
+typedef long (*wgl_bridge_fn)(void *window, unsigned long long va, unsigned width, unsigned height,
+                              unsigned pitch_bytes, unsigned format, unsigned sync_interval);
+
+#ifdef _WIN64
+#define PS4_UMD_DLL "bc250d3d_radeonsi.dll"
+#else
+#define PS4_UMD_DLL "bc250d3d_radeonsi32.dll"
+#endif
+
+static wgl_bridge_fn
+radeonsi_wddm_bridge(void)
+{
+   static wgl_bridge_fn fn;
+   static bool tried;
+
+   if (tried)
+      return fn;
+   tried = true;
+   HMODULE umd = GetModuleHandleA(PS4_UMD_DLL);
+   if (!umd) {
+      char path[MAX_PATH + 32];
+      HMODULE self = NULL;
+      if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             (LPCSTR)(void *)&radeonsi_wddm_bridge, &self) &&
+          GetModuleFileNameA(self, path, MAX_PATH)) {
+         char *slash = strrchr(path, '\\');
+         if (slash) {
+            strcpy(slash + 1, PS4_UMD_DLL);
+            umd = LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+         }
+      }
+   }
+   if (umd)
+      fn = (wgl_bridge_fn)(void *)GetProcAddress(umd, "WindowBridgePresentLinear");
+   if (!fn)
+      fprintf(stderr, "wgl: no WindowBridgePresentLinear in " PS4_UMD_DLL " (error %lu): nothing is presented\n",
+              GetLastError());
+   return fn;
+}
+
+static void
+radeonsi_wddm_present(struct pipe_screen *screen, struct pipe_context *ctx, struct pipe_resource *res, HDC hDC)
+{
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+   static struct pipe_resource *stage;
+   static struct pipe_context *own;
+   HWND window = WindowFromDC(hDC);
+   wgl_bridge_fn bridge = radeonsi_wddm_bridge();
+   struct pipe_fence_handle *fence = NULL;
+   struct pipe_blit_info blit;
+   uint64_t va;
+   unsigned pitch;
+
+   if (!window || !bridge || !res)
+      return;
+   simple_mtx_lock(&lock);
+   if (!ctx) {
+      if (!own)
+         own = screen->context_create(screen, NULL, 0);
+      ctx = own;
+   }
+   if (stage && (stage->width0 != res->width0 || stage->height0 != res->height0))
+      pipe_resource_reference(&stage, NULL);
+   if (!stage) {
+      struct pipe_resource templ;
+
+      memset(&templ, 0, sizeof templ);
+      templ.target = PIPE_TEXTURE_2D;
+      templ.format = PIPE_FORMAT_B8G8R8A8_UNORM;
+      templ.width0 = res->width0;
+      templ.height0 = res->height0;
+      templ.depth0 = 1;
+      templ.array_size = 1;
+      templ.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR;
+      stage = screen->resource_create(screen, &templ);
+   }
+   if (ctx && stage) {
+      memset(&blit, 0, sizeof blit);
+      blit.src.resource = res;
+      blit.src.format = res->format;
+      u_box_2d(0, 0, res->width0, res->height0, &blit.src.box);
+      blit.dst.resource = stage;
+      blit.dst.format = stage->format;
+      u_box_2d(0, 0, res->width0, res->height0, &blit.dst.box);
+      blit.mask = PIPE_MASK_RGBA;
+      blit.filter = PIPE_TEX_FILTER_NEAREST;
+      ctx->blit(ctx, &blit);
+      /* The D3D driver reads the texture on its own context: the copy must have ended. */
+      ctx->flush(ctx, &fence, 0);
+      if (fence) {
+         screen->fence_finish(screen, NULL, fence, 2000ull * 1000 * 1000);
+         screen->fence_reference(screen, &fence, NULL);
+      }
+      /* The swap interval is the frontend's (stw_framebuffer.c waits itself). */
+      if (radeonsi_wddm_resource_linear(stage, &va, &pitch))
+         bridge(window, va, stage->width0, stage->height0, pitch, 0, 0);
+   }
+   simple_mtx_unlock(&lock);
+}
+#endif
+
 #ifdef GALLIUM_LLVMPIPE
 static bool use_llvmpipe = false;
 #endif
@@ -115,6 +231,20 @@ wgl_screen_create(HDC hDC)
 {
    struct sw_winsys *winsys;
    UNUSED bool sw_only = debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false);
+
+#ifdef GALLIUM_RADEONSI_WDDM
+   {
+      struct amdgpu_wddm_adapter adapter = {0};       /* LUID 0: the first adapter of this driver */
+      struct pipe_screen_config config = {0};
+      struct pipe_screen *screen = radeonsi_screen_create_wddm(&adapter, &config);
+
+      if (screen) {
+         use_radeonsi_wddm = true;
+         created_driver_name = "radeonsi";
+         return screen;
+      }
+   }
+#endif
 
    winsys = gdi_create_sw_winsys(gdi_sw_acquire_hdc_by_value, gdi_sw_release_hdc_by_value);
    if (!winsys)
@@ -173,6 +303,13 @@ wgl_present(struct pipe_screen *screen,
 #if defined(HAVE_SWRAST)
    struct sw_winsys *winsys = NULL;
    struct sw_displaytarget *dt = NULL;
+#endif
+
+#ifdef GALLIUM_RADEONSI_WDDM
+   if (use_radeonsi_wddm) {
+      radeonsi_wddm_present(screen, ctx, res, hDC);
+      return;
+   }
 #endif
 
 #ifdef GALLIUM_LLVMPIPE

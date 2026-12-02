@@ -62,6 +62,11 @@ struct pipe_screen *
 radeonsi_screen_create_wddm(const struct amdgpu_wddm_adapter *adapter,
                             const struct pipe_screen_config *config);
 
+/* A linear 32 bit texture of that screen as another driver of the process can take it: its GPU virtual address
+ * (the process's address space) and its pitch in bytes. false for anything else. (si_pipe.c) */
+struct pipe_resource;
+bool radeonsi_wddm_resource_linear(struct pipe_resource *res, uint64_t *va, unsigned *pitch_bytes);
+
 #ifdef __cplusplus
 }
 #endif
