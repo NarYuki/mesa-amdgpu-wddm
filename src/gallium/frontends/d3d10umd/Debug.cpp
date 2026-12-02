@@ -21,6 +21,13 @@ st_debug_parse(void)
    st_debug = debug_get_flags_option("ST_DEBUG", st_debug_flags, st_debug);
 }
 
+#elif defined(D3D10UMD_HW_SCREEN)
+
+/* Hardware (NIR) drivers translate TGSI with tgsi_to_nir, which has the classic texture opcodes
+ * (TEX/TXL/TXB/TXD/TXF/TXQ with SAMPLER declarations) but not the D3D10-style SAMPLE* ones: it
+ * miscompiled them into garbage that crashed radeonsi in CreatePixelShader. Use the old ops. */
+unsigned st_debug = ST_DEBUG_OLD_TEX_OPS;
+
 #endif
 
 

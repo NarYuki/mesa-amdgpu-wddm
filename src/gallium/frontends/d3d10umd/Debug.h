@@ -19,7 +19,7 @@ extern "C" {
 #define ST_DEBUG_TGSI          (1 <<  1)
 
 
-#if MESA_DEBUG
+#if MESA_DEBUG || defined(D3D10UMD_HW_SCREEN)
 extern unsigned st_debug;
 #else
 #define st_debug 0
