@@ -122,6 +122,9 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
    program->dev.has_mad32 = options->compiler_info->has_mad32;
 
    program->dev.has_desc_resource_level = options->compiler_info->has_desc_resource_level;
+   /* PS4_FLAT=1 brings the FLAT instructions back, to look at the hang. */
+   program->dev.no_flat_addressing =
+      options->family == CHIP_LIVERPOOL && !(getenv("PS4_FLAT") && getenv("PS4_FLAT")[0] == '1');
 
    if (program->gfx_level >= GFX12) {
       program->dev.scratch_global_offset_min = -8388608;
