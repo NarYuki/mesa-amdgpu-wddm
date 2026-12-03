@@ -1448,8 +1448,25 @@ _Static_assert(BC250_PROGRESS_RM_DW1 == 0x06603514u, "the KMD fence's RELEASE_ME
 _Static_assert(BC250_PROGRESS_RM_DW2 == 0x40000000u, "DATA_SEL 2, INT_SEL 0, DST_SEL 0");
 
 static void
-bc250_emit_progress_write(uint8_t *dst, uint64_t va, uint64_t value)
+bc250_emit_progress_write(uint8_t *dst, uint64_t va, uint64_t value, enum amd_gfx_level gfx_level)
 {
+   if (gfx_level < GFX9) {
+      /* GFX7 (PS4 Liverpool): the gfx ring's ME has no RELEASE_MEM (it stops on it). The same write as
+       * gfx_v7_0_ring_emit_fence_gfx: EVENT_WRITE_EOP with CACHE_FLUSH_AND_INV_TS at index 5, TC and TCL1
+       * write-back, the 64-bit value, no interrupt; two NOP dwords keep the eight-dword size. */
+      const uint32_t eop[BC250_PROGRESS_WRITE_DW] = {
+         PKT3(PKT3_EVENT_WRITE_EOP, 4, 0),
+         EVENT_TYPE(V_028A90_CACHE_FLUSH_AND_INV_TS_EVENT) | EVENT_INDEX(5) | (1u << 16) /* TCL1 */ | (1u << 17) /* TC */,
+         (uint32_t)va,
+         ((uint32_t)(va >> 32) & 0xffffu) | (2u << 29) /* DATA_SEL 64-bit value */ | (0u << 24) /* INT_SEL none */,
+         (uint32_t)value,
+         (uint32_t)(value >> 32),
+         PKT3(PKT3_NOP, 0, 0),
+         0,
+      };
+      memcpy(dst, eop, sizeof(eop));
+      return;
+   }
    const uint32_t packet[BC250_PROGRESS_WRITE_DW] = {
       PKT3(PKT3_RELEASE_MEM, 6, 0),
       BC250_PROGRESS_RM_DW1,
@@ -1622,7 +1639,7 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
        * the CP is done with the slot's bytes, which the slot's reuse relies on, as it did on the kernel
        * signal queued after the IB1. */
       if (gpu_progress)
-         bc250_emit_progress_write(dst, queue->bc250_progress_va, progress_value);
+         bc250_emit_progress_write(dst, queue->bc250_progress_va, progress_value, ws->gpu_info.gfx_level);
       va = queue->bc250_gather[queue->bc250_gather_index].bo->va;
 
       if (!copy_all && copies) {
