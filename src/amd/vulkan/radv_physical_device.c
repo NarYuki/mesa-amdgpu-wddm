@@ -978,8 +978,10 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .EXT_fragment_shader_interlock = radv_has_pops(pdev),
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
-      .EXT_graphics_pipeline_library =
-         !radv_bc250_task_strict_ext(pdev) && !pdev->use_llvm && !(RADV_DEBUG(instance, NO_GPL)),
+      /* ps4: not on Liverpool (GFX7): pipelines fast-linked from libraries drew nothing for triangle strips (DXVK's
+       * D3D9 and D3D11 use GPL when it is offered; with full pipelines the same draws are right). */
+      .EXT_graphics_pipeline_library = !radv_bc250_task_strict_ext(pdev) && !pdev->use_llvm &&
+                                       !(RADV_DEBUG(instance, NO_GPL)) && pdev->info.family != CHIP_LIVERPOOL,
       .EXT_hdr_metadata = true,
       .EXT_host_image_copy = radv_host_image_copy_enabled(pdev),
       .EXT_host_query_reset = true,
@@ -1525,7 +1527,7 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
       .attachmentFeedbackLoopLayout = true,
 
       /* VK_EXT_graphics_pipeline_library */
-      .graphicsPipelineLibrary = !radv_bc250_task_strict_ext(pdev),
+      .graphicsPipelineLibrary = !radv_bc250_task_strict_ext(pdev) && pdev->info.family != CHIP_LIVERPOOL,
 
       /* VK_EXT_extended_dynamic_state3 */
       .extendedDynamicState3TessellationDomainOrigin = true,
