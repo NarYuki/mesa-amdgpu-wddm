@@ -1646,6 +1646,39 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
       }
    }
 
+   /* BC250_DUMP_IBS=<directory>: every IB as it goes to the kernel, one file a submission
+    * (ib-<pid>-<n>-<va>.bin, raw dwords), written and closed before the submit. After a hang the
+    * newest files are what the CP was given; the KMD's hang line names the IB by its address. */
+   {
+      static const char *dump_dir;
+      static int dump_checked;
+      static unsigned dump_count;
+      if (!dump_checked) {
+         dump_dir = getenv("BC250_DUMP_IBS");
+         dump_checked = 1;
+      }
+      if (dump_dir && dump_dir[0]) {
+         const uint8_t *src = NULL;
+         if (n == 1 && ibs[0].bo) {
+            uint8_t *m = ws->base.buffer_map(&ws->base, ibs[0].bo, false, NULL);
+            if (m)
+               src = m + (ibs[0].va - ibs[0].bo->va);
+         } else if (n > 1) {
+            src = queue->bc250_gather_map;
+         }
+         if (src) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s\\ib-%lu-%06u-%" PRIx64 ".bin", dump_dir,
+                     (unsigned long)GetCurrentProcessId(), dump_count++, va);
+            FILE *f = fopen(path, "wb");
+            if (f) {
+               fwrite(src, 1, bytes, f);
+               fclose(f);
+            }
+         }
+      }
+   }
+
    memset(&blob, 0, sizeof(blob));
    _Static_assert(offsetof(struct bc250_submit_blob, ib) == 40, "BC2S prefix is 40 bytes");
    _Static_assert(sizeof(struct bc250_ib_blob) == 32, "BC2S ib is 32 bytes");

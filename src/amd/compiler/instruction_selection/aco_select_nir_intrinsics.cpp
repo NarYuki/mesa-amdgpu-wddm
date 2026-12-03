@@ -798,7 +798,8 @@ lower_global_address(isel_context* ctx, Builder& bld, uint32_t payload_size, uin
          offset_src = nullptr;
       }
 
-      if (bld.program->gfx_level >= GFX7 && address.type() == RegType::vgpr)
+      if (bld.program->gfx_level >= GFX7 && address.type() == RegType::vgpr &&
+          !bld.program->dev.no_flat_addressing)
          format = Format::FLAT;
    }
 
@@ -832,8 +833,8 @@ lower_global_address(isel_context* ctx, Builder& bld, uint32_t payload_size, uin
       if (offset.id() && (address.type() == RegType::vgpr
                              ? offset.type() != RegType::sgpr
                              : add_might_overflow(ctx, offset_src, const_offset + payload_size))) {
-         if (offset.type() == RegType::vgpr && bld.program->gfx_level > GFX6) {
-            assert(address.type() == RegType::sgpr);
+         if (offset.type() == RegType::vgpr && bld.program->gfx_level > GFX6 &&
+             address.type() == RegType::sgpr) {
             address = add64_const64(bld, address, const_offset);
             const_offset = 0;
          } else {
@@ -919,7 +920,8 @@ global_load_callback(Builder& bld, const LoadEmitInfo& info, unsigned bytes_need
    RegClass rc = RegClass::get(RegType::vgpr, bytes_size);
    Temp val = rc == info.dst.regClass() ? info.dst : bld.tmp(rc);
    if (format == Format::MUBUF) {
-      assert(bld.program->gfx_level == GFX6 || addr.type() != RegType::vgpr);
+      assert(bld.program->gfx_level == GFX6 || bld.program->dev.no_flat_addressing ||
+             addr.type() != RegType::vgpr);
 
       aco_ptr<Instruction> mubuf{
          create_instruction(mubuf_op, Format::MUBUF, 3 + 2 * info.disable_wqm, 1)};
@@ -2506,7 +2508,8 @@ visit_store_global(isel_context* ctx, nir_intrinsic_instr* instr)
          init_disable_wqm(bld, flat->flatlike(), true);
          ctx->block->instructions.emplace_back(std::move(flat));
       } else {
-         assert(ctx->options->gfx_level == GFX6 || write_address.type() != RegType::vgpr);
+         assert(ctx->options->gfx_level == GFX6 || ctx->program->dev.no_flat_addressing ||
+                write_address.type() != RegType::vgpr);
 
          aco_opcode op = get_buffer_store_op(write_datas[i].bytes());
 
@@ -2649,7 +2652,8 @@ visit_global_atomic(isel_context* ctx, nir_intrinsic_instr* instr)
       init_disable_wqm(bld, flat->flatlike(), true);
       ctx->block->instructions.emplace_back(std::move(flat));
    } else {
-      assert(ctx->options->gfx_level == GFX6 || addr.type() != RegType::vgpr);
+      assert(ctx->options->gfx_level == GFX6 || ctx->program->dev.no_flat_addressing ||
+             addr.type() != RegType::vgpr);
 
       UNUSED aco_opcode image_op;
       translate_buffer_image_atomic_op(nir_op, &op32, &op64, &image_op);

@@ -2599,7 +2599,9 @@ ac_get_compute_resource_limits(const struct radeon_info *info, unsigned waves_pe
        * size is 64. This has shown some good improvements if # of CUs
        * per SE is not a multiple of 4.
        */
-      if (num_cu_per_se % 4 && waves_per_threadgroup == 1)
+      /* PS4_FORCE_SIMD_DIST=0 leaves the bit off on Liverpool (tried 2026-12-02 for the compute hang: no change). */
+      if (num_cu_per_se % 4 && waves_per_threadgroup == 1 &&
+          !(info->family == CHIP_LIVERPOOL && getenv("PS4_FORCE_SIMD_DIST") && getenv("PS4_FORCE_SIMD_DIST")[0] == '0'))
          compute_resource_limits |= S_00B854_FORCE_SIMD_DIST(1);
 
       assert(threadgroups_per_cu >= 1 && threadgroups_per_cu <= 8);

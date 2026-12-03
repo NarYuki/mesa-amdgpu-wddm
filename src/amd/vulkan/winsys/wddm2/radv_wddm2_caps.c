@@ -157,6 +157,11 @@ radv_wddm2_caps_parse(const uint8_t *blob, size_t blob_size, bool compiler_compa
    info->has_vm_always_valid = true;
    info->has_timeline_syncobj = true;
    info->spi_cu_en = ~0u;
+   /* PS4 (Liverpool): PS4_CU_EN=<hex> is the compute unit mask of COMPUTE_STATIC_THREAD_MGMT and the SPI CU
+    * enables, to try the mask the kernel driver reads from the fuses (0x3EF: ten CUs a shader engine, CU 4
+    * inactive) against the all-ones default. */
+   if (info->family == CHIP_LIVERPOOL && getenv("PS4_CU_EN"))
+      info->spi_cu_en = (uint32_t)strtoul(getenv("PS4_CU_EN"), NULL, 16);
    info->pcie_gen = dev->pcie_gen;
    info->pcie_num_lanes = dev->pcie_num_lanes;
    info->max_gflops = (info->gfx_level >= GFX11 ? 256 : 128) * info->num_cu * info->max_gpu_freq_mhz / 1000;

@@ -3011,6 +3011,14 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
    pdev->force_64_byte_sampled_image = !pdev->use_fmask && pdev->drirc.debug.force_64_byte_sampled_image;
 
    pdev->use_hiz = !(RADV_DEBUG(instance, NO_HIZ));
+   /* PS4 (Liverpool): the HTILE masked clear (a compute shader with global loads and stores) never ended on
+    * this chip while ACO emitted FLAT instructions for it; with MUBUF it does (aco_ir.cpp, 2026-12-03).
+    * PS4_HIZ=0 turns HiZ off. */
+   if (pdev->info.family == CHIP_LIVERPOOL) {
+      const char *e = getenv("PS4_HIZ");
+      if (e && e[0] == '0')
+         pdev->use_hiz = false;
+   }
 
    if (pdev->info.gfx_level == GFX12) {
       const char *gfx12_hiz_wa_str = pdev->drirc.performance.gfx12_hiz_wa;

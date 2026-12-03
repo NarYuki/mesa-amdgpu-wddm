@@ -153,6 +153,9 @@ struct wsi_device {
       VkResult (*create_image_memory)(VkDevice device, void *resource,
                                       const VkAllocationCallbacks *alloc,
                                       VkDeviceMemory *out);
+      /* PS4 (wddm2 on Liverpool): the GPU virtual address of a device memory, for the present of a CPU-path
+       * image through the D3D driver's window bridge (wsi_common_win32.cpp). NULL: no such present. */
+      uint64_t (*get_memory_va)(VkDevice device, VkDeviceMemory memory);
    } win32;
 
    struct {

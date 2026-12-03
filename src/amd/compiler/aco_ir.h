@@ -2306,6 +2306,9 @@ struct DeviceInfo {
    bool has_point_sample_accel = false;
    bool has_gfx6_mrt_export_bug = false;
    bool has_desc_resource_level = false;
+   /* PS4 (Liverpool): a FLAT memory instruction never returns on this chip (the wave stays in the shader, the
+    * dispatch never ends). Global addresses go through MUBUF with a 64 bit address, as on GFX6. */
+   bool no_flat_addressing = false;
 
    int32_t scratch_global_offset_min;
    int32_t scratch_global_offset_max;
