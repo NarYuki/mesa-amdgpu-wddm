@@ -896,7 +896,39 @@ ResourceResolveSubResource(D3D10DDI_HDEVICE hDevice,        // IN
                            UINT SrcSubResource,             // IN
                            DXGI_FORMAT ResolveFormat)       // IN
 {
-   LOG_UNSUPPORTED_ENTRYPOINT();
+   /* The resolve is a blit from the multisampled resource to the single-sampled one: radeonsi averages the
+    * samples (its MSAA resolve path). (c) 2026 the ps4-uefi authors, MIT. */
+   LOG_ENTRYPOINT();
+
+   struct pipe_context *pipe = CastPipeContext(hDevice);
+   Resource *dst = CastResource(hDstResource);
+   Resource *src = CastResource(hSrcResource);
+   if (!dst || !src || !dst->resource || !src->resource)
+      return;
+
+   unsigned dst_level, src_level;
+   struct pipe_box dst_box, src_box;
+   subResourceBox(dst->resource, DstSubResource, &dst_level, &dst_box);
+   subResourceBox(src->resource, SrcSubResource, &src_level, &src_box);
+
+   enum pipe_format fmt = FormatTranslate(ResolveFormat, false);
+   if (fmt == PIPE_FORMAT_NONE)
+      fmt = dst->resource->format;
+
+   struct pipe_blit_info b;
+   memset(&b, 0, sizeof b);
+   b.src.resource = src->resource;
+   b.src.level = src_level;
+   b.src.box = src_box;
+   b.src.format = fmt;
+   b.dst.resource = dst->resource;
+   b.dst.level = dst_level;
+   b.dst.box = dst_box;
+   b.dst.format = fmt;
+   b.mask = util_format_is_depth_or_stencil(fmt) ? PIPE_MASK_ZS : PIPE_MASK_RGBA;
+   b.filter = PIPE_TEX_FILTER_NEAREST;
+   pipe->blit(pipe, &b);
+   dst->writeVersion++;
 }
 
 

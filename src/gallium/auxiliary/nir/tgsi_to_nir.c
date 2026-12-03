@@ -1400,6 +1400,7 @@ ttn_sample(struct ttn_compile *c, nir_def **src)
    case TGSI_OPCODE_SAMPLE_C:    op = nir_texop_tex; shadow = true; break;
    case TGSI_OPCODE_SAMPLE_C_LZ: op = nir_texop_txl; shadow = true; break;
    case TGSI_OPCODE_GATHER4:     op = nir_texop_tg4; break;
+   case TGSI_OPCODE_LOD:         op = nir_texop_lod; break;
    case TGSI_OPCODE_SAMPLE_I:    op = nir_texop_txf; has_sampler = false; break;
    case TGSI_OPCODE_SAMPLE_I_MS: op = nir_texop_txf_ms; has_sampler = false; break;
    default:
@@ -1438,8 +1439,9 @@ ttn_sample(struct ttn_compile *c, nir_def **src)
    instr->sampler_dim = dim;
    instr->is_array = is_array;
    instr->is_shadow = shadow;
-   instr->coord_components = glsl_get_sampler_dim_coordinate_components(dim) + (is_array ? 1 : 0);
-   instr->dest_type = shadow ? nir_type_float32 : type;
+   instr->coord_components = glsl_get_sampler_dim_coordinate_components(dim) +
+                             (is_array && op != nir_texop_lod ? 1 : 0);
+   instr->dest_type = shadow || op == nir_texop_lod ? nir_type_float32 : type;
    instr->texture_index = sview;
    instr->sampler_index = samp;
    if (op == nir_texop_tg4)
@@ -1503,10 +1505,42 @@ ttn_sample(struct ttn_compile *c, nir_def **src)
    nir_def_init(&instr->instr, &instr->def, nir_tex_instr_dest_size(instr), 32);
    nir_builder_instr_insert(b, &instr->instr);
 
+   if (op == nir_texop_lod)  /* D3D lod: (clamped, unclamped, 0, 0), not swizzled by the resource */
+      return nir_pad_vector_imm_int(b, &instr->def, 0, 4);
    nir_def *res = shadow ? nir_replicate(b, &instr->def, 4) : nir_pad_vector_imm_int(b, &instr->def, 0, 4);
    const unsigned swz[4] = {inst->Src[1].Register.SwizzleX, inst->Src[1].Register.SwizzleY,
                             inst->Src[1].Register.SwizzleZ, inst->Src[1].Register.SwizzleW};
    return nir_swizzle(b, res, swz, 4);
+}
+
+/* SAMPLE_INFO dst, sview (D3D10.1 sample_info): the sample count of the SVIEW unit's resource in .x, as an
+ * integer (the frontend asks for the uint form). The rasterizer operand is answered by the frontend. */
+static nir_def *
+ttn_sample_info(struct ttn_compile *c, nir_def **src)
+{
+   nir_builder *b = &c->build;
+   struct tgsi_full_instruction *inst = &c->token->FullInstruction;
+   const unsigned sview = inst->Src[0].Register.Index;
+   const unsigned target = sview < PIPE_MAX_SHADER_SAMPLER_VIEWS && c->sview_targets[sview] ? c->sview_targets[sview] - 1
+                                                                                    : TGSI_TEXTURE_2D;
+   enum glsl_sampler_dim dim;
+   bool shadow, is_array;
+   get_texture_info(target, &dim, &shadow, &is_array);
+   if (dim != GLSL_SAMPLER_DIM_MS)
+      return nir_imm_ivec4(b, 1, 0, 0, 0);       /* not multisampled: one sample */
+   nir_alu_type type = sview < c->num_samp_types ? c->samp_types[sview] : nir_type_float32;
+   nir_variable *tvar = get_texture_var(c, sview, dim, is_array, base_type_for_alu_type(type), true);
+   nir_tex_instr *q = nir_tex_instr_create(b->shader, 1);
+   q->op = nir_texop_texture_samples;
+   q->dest_type = nir_type_uint32;
+   q->can_speculate = true;
+   q->sampler_dim = dim;
+   q->is_array = is_array;
+   q->texture_index = sview;
+   q->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &nir_build_deref_var(b, tvar)->def);
+   nir_def_init(&q->instr, &q->def, 1, 32);
+   nir_builder_instr_insert(b, &q->instr);
+   return nir_pad_vector_imm_int(b, &q->def, 0, 4);
 }
 
 /* SVIEWINFO dst, lod.x, sview: (width, height, depth/layers, levels) of the SVIEW unit. */
@@ -2092,7 +2126,12 @@ ttn_emit_instruction(struct ttn_compile *c)
    case TGSI_OPCODE_SAMPLE_I:
    case TGSI_OPCODE_SAMPLE_I_MS:
    case TGSI_OPCODE_GATHER4:
+   case TGSI_OPCODE_LOD:
       dst = ttn_sample(c, src);
+      break;
+
+   case TGSI_OPCODE_SAMPLE_INFO:
+      dst = ttn_sample_info(c, src);
       break;
 
    case TGSI_OPCODE_SVIEWINFO:

@@ -35,8 +35,10 @@
 #include "util/u_hash_table.h"
 #include "cso_cache/cso_context.h"
 
-#define SUPPORT_MSAA 0
-#define SUPPORT_D3D10_1 0
+/* PS4 (radeonsi): MSAA and the D3D10.1 interface (feature level 10_1), which ANGLE needs for OpenGL ES 3.0 -
+ * without it every Chromium-based program (Edge, Steam's web views, Electron) rendered on the CPU. */
+#define SUPPORT_MSAA 1
+#define SUPPORT_D3D10_1 1
 #define SUPPORT_D3D11 0
 
 

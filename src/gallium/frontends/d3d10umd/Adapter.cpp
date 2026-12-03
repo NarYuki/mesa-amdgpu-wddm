@@ -235,6 +235,8 @@ GetCaps(D3D10DDI_HADAPTER hAdapter,
         const D3D10_2DDIARG_GETCAPS *pData)
 {
    LOG_ENTRYPOINT();
+   if (D3D10UmdTraceActive())
+      DebugPrintf("GetCaps: type %u size %u\n", (unsigned)pData->Type, (unsigned)pData->DataSize);
    memset(pData->pData, 0, pData->DataSize);
    return S_OK;
 }

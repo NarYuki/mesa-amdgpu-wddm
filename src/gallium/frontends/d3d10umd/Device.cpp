@@ -111,6 +111,9 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
       DebugPrintf("pUMCallbacks = %p\n", pCreateData->pUMCallbacks);
    }
 
+   if (D3D10UmdTraceActive())
+      DebugPrintf("CreateDevice: interface %08x version %08x flags %08x\n", (unsigned)pCreateData->Interface,
+                  (unsigned)pCreateData->Version, (unsigned)pCreateData->Flags);
    switch (pCreateData->Interface) {
    case D3D10_0_DDI_INTERFACE_VERSION:
    case D3D10_0_x_DDI_INTERFACE_VERSION:
@@ -490,6 +493,41 @@ Flush(D3D10DDI_HDEVICE hDevice)  // IN
  * ----------------------------------------------------------------------
  */
 
+/* A typeless format answers as its family (the D3D runtime checks at device creation that a typeless format
+ * reports what its typed members do: a typed MSAA format under a "not supported" typeless one failed a
+ * feature level 10_1 device). The colour member, and the depth member where the family has one. */
+static void
+TypelessFamily(DXGI_FORMAT f, DXGI_FORMAT *color, DXGI_FORMAT *depth)
+{
+   *color = DXGI_FORMAT_UNKNOWN;
+   *depth = DXGI_FORMAT_UNKNOWN;
+   switch (f) {
+   case DXGI_FORMAT_R32G32B32A32_TYPELESS: *color = DXGI_FORMAT_R32G32B32A32_UINT; break;
+   case DXGI_FORMAT_R32G32B32_TYPELESS:    *color = DXGI_FORMAT_R32G32B32_UINT; break;
+   case DXGI_FORMAT_R16G16B16A16_TYPELESS: *color = DXGI_FORMAT_R16G16B16A16_UINT; break;
+   case DXGI_FORMAT_R32G32_TYPELESS:       *color = DXGI_FORMAT_R32G32_UINT; break;
+   case DXGI_FORMAT_R32G8X24_TYPELESS:     *color = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+                                           *depth = DXGI_FORMAT_D32_FLOAT_S8X24_UINT; break;
+   case DXGI_FORMAT_R10G10B10A2_TYPELESS:  *color = DXGI_FORMAT_R10G10B10A2_UINT; break;
+   case DXGI_FORMAT_R8G8B8A8_TYPELESS:     *color = DXGI_FORMAT_R8G8B8A8_UINT; break;
+   case DXGI_FORMAT_R16G16_TYPELESS:       *color = DXGI_FORMAT_R16G16_UINT; break;
+   case DXGI_FORMAT_R32_TYPELESS:          *color = DXGI_FORMAT_R32_UINT; *depth = DXGI_FORMAT_D32_FLOAT; break;
+   case DXGI_FORMAT_R24G8_TYPELESS:        *color = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+                                           *depth = DXGI_FORMAT_D24_UNORM_S8_UINT; break;
+   case DXGI_FORMAT_R8G8_TYPELESS:         *color = DXGI_FORMAT_R8G8_UINT; break;
+   case DXGI_FORMAT_R16_TYPELESS:          *color = DXGI_FORMAT_R16_UINT; *depth = DXGI_FORMAT_D16_UNORM; break;
+   case DXGI_FORMAT_R8_TYPELESS:           *color = DXGI_FORMAT_R8_UINT; break;
+   case DXGI_FORMAT_BC1_TYPELESS:          *color = DXGI_FORMAT_BC1_UNORM; break;
+   case DXGI_FORMAT_BC2_TYPELESS:          *color = DXGI_FORMAT_BC2_UNORM; break;
+   case DXGI_FORMAT_BC3_TYPELESS:          *color = DXGI_FORMAT_BC3_UNORM; break;
+   case DXGI_FORMAT_BC4_TYPELESS:          *color = DXGI_FORMAT_BC4_UNORM; break;
+   case DXGI_FORMAT_BC5_TYPELESS:          *color = DXGI_FORMAT_BC5_UNORM; break;
+   case DXGI_FORMAT_B8G8R8A8_TYPELESS:     *color = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+   case DXGI_FORMAT_B8G8R8X8_TYPELESS:     *color = DXGI_FORMAT_B8G8R8X8_UNORM; break;
+   default: break;
+   }
+}
+
 void APIENTRY
 CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
                    DXGI_FORMAT Format,       // IN
@@ -501,6 +539,25 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
    struct pipe_screen *screen = pipe->screen;
 
    *pFormatCaps = 0;
+
+#if SUPPORT_MSAA
+   {
+      DXGI_FORMAT color, depth;
+      TypelessFamily(Format, &color, &depth);
+      if (color != DXGI_FORMAT_UNKNOWN) {
+         UINT c = 0, d = 0;
+         CheckFormatSupport(hDevice, color, &c);
+         if (depth != DXGI_FORMAT_UNKNOWN)
+            CheckFormatSupport(hDevice, depth, &d);
+         *pFormatCaps = ((c == D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED) ? 0 : c) |
+                        ((d == D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED) ? 0 : d);
+         if (D3D10UmdTraceActive())
+            DebugPrintf("caps: format %u (typeless, as %u/%u) -> 0x%x\n", (unsigned)Format, (unsigned)color,
+                        (unsigned)depth, *pFormatCaps);
+         return;
+      }
+   }
+#endif
 
    enum pipe_format format = FormatTranslate(Format, false);
    if (format == PIPE_FORMAT_NONE) {
@@ -523,7 +580,8 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
 
 #if SUPPORT_MSAA
       if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
-                                      PIPE_BIND_RENDER_TARGET)) {
+                                      PIPE_BIND_RENDER_TARGET) &&
+          !(Format >= DXGI_FORMAT_R32G32B32A32_TYPELESS && Format <= DXGI_FORMAT_R32G32B32_SINT)) {
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
       }
 #endif
@@ -535,11 +593,48 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
 
 #if SUPPORT_MSAA
       if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
-                                      PIPE_BIND_RENDER_TARGET)) {
-         *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+                                      PIPE_BIND_RENDER_TARGET) ||
+          screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
+                                      PIPE_BIND_SAMPLER_VIEW)) {
+         if (!(Format >= DXGI_FORMAT_R32G32B32A32_TYPELESS && Format <= DXGI_FORMAT_R32G32B32_SINT))
+            *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
       }
 #endif
    }
+
+#if SUPPORT_MSAA
+   /* Depth/stencil formats: feature level 10_1 requires 4x MSAA on them as well (D16, D24S8, D32F, D32FS8);
+    * the colour-target test above never sees them. */
+   {
+      enum pipe_format zs = FormatTranslate(Format, true);
+      if (zs != PIPE_FORMAT_NONE && util_format_is_depth_or_stencil(zs) &&
+          screen->is_format_supported(screen, zs, PIPE_TEXTURE_2D, 4, 4, PIPE_BIND_DEPTH_STENCIL))
+         *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+   }
+#endif
+#if SUPPORT_MSAA
+   /* What a depth format and a depth format's read view can be at all (the runtime refuses a device that
+    * claims more): a depth/stencil format is no colour target and is not sampled under its own name; its read
+    * views are sampled (and loaded multisampled) only. */
+   switch (Format) {
+   case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+   case DXGI_FORMAT_D32_FLOAT:
+   case DXGI_FORMAT_D24_UNORM_S8_UINT:
+   case DXGI_FORMAT_D16_UNORM:
+      *pFormatCaps &= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+      break;
+   case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+   case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+   case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+   case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+      *pFormatCaps &= D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE | D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+      break;
+   default:
+      break;
+   }
+#endif
+   if (D3D10UmdTraceActive())
+      DebugPrintf("caps: format %u -> 0x%x\n", (unsigned)Format, *pFormatCaps);
 }
 
 
@@ -563,8 +658,22 @@ CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,        // IN
 {
    //LOG_ENTRYPOINT();
 
-   /* XXX: Disable MSAA */
    *pNumQualityLevels = 0;
+#if SUPPORT_MSAA
+   /* 1 sample: one level by definition. 4x (the count feature level 10_1 requires, and the only one offered):
+    * one level exactly when CheckFormatSupport says the format is a multisample render target - the runtime
+    * checks that the two answers agree. */
+   if (SampleCount == 1) {
+      *pNumQualityLevels = 1;
+   } else if (SampleCount == 4) {
+      UINT caps = 0;
+      CheckFormatSupport(hDevice, Format, &caps);
+      if (caps != D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED && (caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET))
+         *pNumQualityLevels = 1;
+   }
+#endif
+   if (D3D10UmdTraceActive())
+      DebugPrintf("caps: msaa format %u count %u -> %u levels\n", (unsigned)Format, SampleCount, *pNumQualityLevels);
 }
 
 

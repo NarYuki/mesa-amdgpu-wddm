@@ -172,10 +172,10 @@ static struct dx10_opcode_xlate opcode_xlate[D3D10_SB_NUM_OPCODES] = {
    {D3D10_SB_OPCODE_DCL_INDEXABLE_TEMP,               OF_FLOAT, TGSI_EXPAND},
    {D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS,                 OF_FLOAT, TGSI_LOG_UNSUPPORTED},
    {D3D10_SB_OPCODE_RESERVED0,                        OF_FLOAT, TGSI_LOG_UNSUPPORTED},
-   {D3D10_1_SB_OPCODE_LOD,                            OF_FLOAT, TGSI_LOG_UNSUPPORTED},
-   {D3D10_1_SB_OPCODE_GATHER4,                        OF_FLOAT, TGSI_LOG_UNSUPPORTED},
-   {D3D10_1_SB_OPCODE_SAMPLE_POS,                     OF_FLOAT, TGSI_LOG_UNSUPPORTED},
-   {D3D10_1_SB_OPCODE_SAMPLE_INFO,                    OF_FLOAT, TGSI_LOG_UNSUPPORTED}
+   {D3D10_1_SB_OPCODE_LOD,                            OF_FLOAT, TGSI_EXPAND},
+   {D3D10_1_SB_OPCODE_GATHER4,                        OF_FLOAT, TGSI_EXPAND},
+   {D3D10_1_SB_OPCODE_SAMPLE_POS,                     OF_FLOAT, TGSI_EXPAND},
+   {D3D10_1_SB_OPCODE_SAMPLE_INFO,                    OF_FLOAT, TGSI_EXPAND}
 };
 
 #define SHADER_MAX_TEMPS 4096
@@ -1391,9 +1391,17 @@ Shader_tgsi_translate(const unsigned *code,
          break;
 
       case D3D10_SB_OPCODE_LD_MS:
-         /* XXX: We don't support multi-sampling yet, but we need to parse
-          * this opcode regardless, so we just ignore sample index operand
-          * for now */
+         if (!(st_debug & ST_DEBUG_OLD_TEX_OPS)) {
+            /* ld_ms dst, address, resource, sampleIndex (MSAA, feature level 10_1) */
+            struct ureg_src srcreg[3];
+            srcreg[0] = translate_src_operand(&sx, &opcode.src[0], OF_INT);
+            srcreg[1] = translate_src_operand(&sx, &opcode.src[1], OF_INT);
+            srcreg[2] = translate_src_operand(&sx, &opcode.src[2], OF_INT);
+            sample_ureg_emit(ureg, TGSI_OPCODE_SAMPLE_I_MS, 3, &opcode,
+                             translate_dst_operand(&sx, &opcode.dst[0], opcode.saturate), srcreg);
+            break;
+         }
+         FALLTHROUGH;
       case D3D10_SB_OPCODE_LD:
          if (st_debug & ST_DEBUG_OLD_TEX_OPS) {
             unsigned resource = opcode.src[1].base.index[0].imm;
@@ -1514,6 +1522,42 @@ Shader_tgsi_translate(const unsigned *code,
             }
             ureg_release_temporary(ureg, r0);
          }
+         break;
+
+      /* Shader model 4.1 (feature level 10_1). (c) 2026 the ps4-uefi authors, MIT. */
+      case D3D10_1_SB_OPCODE_GATHER4:
+      case D3D10_1_SB_OPCODE_LOD: {
+         struct ureg_src srcreg[3];
+         srcreg[0] = translate_src_operand(&sx, &opcode.src[0], OF_FLOAT);
+         srcreg[1] = translate_src_operand(&sx, &opcode.src[1], OF_UINT);
+         srcreg[2] = translate_src_operand(&sx, &opcode.src[2], OF_UINT);
+         sample_ureg_emit(ureg, opcode.type == D3D10_1_SB_OPCODE_GATHER4 ? TGSI_OPCODE_GATHER4 : TGSI_OPCODE_LOD, 3,
+                          &opcode, translate_dst_operand(&sx, &opcode.dst[0], opcode.saturate), srcreg);
+         break;
+      }
+
+      case D3D10_1_SB_OPCODE_SAMPLE_INFO: {
+         /* sample_info dst, resource|rasterizer: the sample count in .x; float unless _uint */
+         struct ureg_dst dst = translate_dst_operand(&sx, &opcode.dst[0], opcode.saturate);
+         struct ureg_dst t = ureg_DECL_temporary(ureg);
+         const bool as_uint = opcode.specific.resinfo_ret_type != 0;
+         if (opcode.src[0].base.type == D3D10_SB_OPERAND_TYPE_RESOURCE) {
+            struct ureg_src res = translate_src_operand(&sx, &opcode.src[0], OF_UINT);
+            struct ureg_src srcs[2] = {res, res};
+            ureg_insn(ureg, TGSI_OPCODE_SAMPLE_INFO, &t, 1, srcs, 2, 0);
+         } else {
+            ureg_MOV(ureg, t, ureg_imm4u(ureg, 1, 0, 0, 0));   /* the rasterizer: one sample */
+         }
+         if (!as_uint)
+            ureg_U2F(ureg, t, ureg_src(t));
+         ureg_MOV(ureg, dst, ureg_scalar(ureg_src(t), TGSI_SWIZZLE_X));
+         ureg_release_temporary(ureg, t);
+         break;
+      }
+
+      case D3D10_1_SB_OPCODE_SAMPLE_POS:
+         /* the standard positions are not tabled here: the pixel centre for every sample */
+         ureg_MOV(ureg, translate_dst_operand(&sx, &opcode.dst[0], opcode.saturate), ureg_imm4f(ureg, 0, 0, 0, 0));
          break;
 
       case D3D10_SB_OPCODE_SAMPLE:
