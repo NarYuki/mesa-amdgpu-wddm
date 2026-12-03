@@ -88,6 +88,7 @@ enum radeon_family
    CHIP_BONAIRE,
    CHIP_KAVERI,
    CHIP_KABINI,
+   CHIP_LIVERPOOL,      /* PlayStation 4 APU GPU (1002:9920/9922/9923), Kaveri-class, 2 SE */
    CHIP_HAWAII,         /* Radeon 290, 390 */
    /* GFX8 (Volcanic Islands & Polaris) */
    CHIP_TONGA,          /* Radeon 285, 380 */
