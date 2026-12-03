@@ -88,6 +88,15 @@ struct radv_wddm2_winsys {
    unsigned make_resident_flags;
    unsigned make_resident_flags_internal;
    bool bc250; /* caps blob was ours; allocate/context/submit use the BC2* contract */
+   uint32_t submittable_node_mask; /* caps v3: WDDM nodes a UMD may submit to (bit 0 = GFX) */
+
+   /* Per-chip GPU VA layout, see radv_wddm2_bo.h (PS4: GFX7 has a 40-bit VM). */
+   struct {
+      uint64_t replay_start; /* end of the general heap */
+      uint64_t replay_end;
+      uint64_t prt_mask;     /* sparse alias bit, 0 when there is no alias view */
+      uint64_t limit;        /* first address no BO may reach (exclusive end of usable VA) */
+   } va;
    /* bc250 submission of several IBs: false (the default) writes IB2 calls into the gather
     * slot, true copies every IB into it (BC250_IB_NOCOPY=0, or BC250_IB_DWORDS set). */
    bool bc250_gather_copy;

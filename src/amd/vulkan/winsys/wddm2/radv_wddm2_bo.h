@@ -31,15 +31,23 @@
 #include "radv_wddm2_winsys.h"
 #include "util/os_time.h"
 
-#define RADV_WDDM2_HEAP_START         0x0000000200000000ull
-#define RADV_WDDM2_32BIT_HEAP_START    0x0000000100000000ull
-/* Both sparse views must stay below the GFX10 canonical-address hole (bit 47).
- * Ordinary, imported and capture/replay allocations all keep control bit 46 clear.
- * Linux reference: amdgpu_kms.c AMDGPU_INFO_DEV_INFO VA limits; E33 high-VA controls.
+/* GPU VA layout. 4..8 GiB is the 32-bit heap (address32_hi = 1), the general heap starts at 8 GiB. The top
+ * end depends on the GPUVM width and lives in radv_wddm2_winsys::va (radv_wddm2_va_layout_init):
+ *   GFX9+ (48-bit VM, BC-250): general [8 GiB, 32 TiB), replay [32 TiB, 32 TiB + 4 GiB), PRT alias bit 46,
+ *     both sparse views below the GFX10 canonical-address hole (bit 47).
+ *   GFX6-8 (40-bit VM, PS4 Liverpool): general [8 GiB, top - 4 GiB), replay [top - 4 GiB, top), no PRT
+ *     alias (sparse is off on GFX7-8 in Mesa).
  */
-#define RADV_WDDM2_PRT_CONTROL_BIT    46
-#define RADV_WDDM2_PRT_CONTROL_MASK   (1ull << RADV_WDDM2_PRT_CONTROL_BIT)
-#define RADV_WDDM2_REPLAY_HEAP_START   (1ull << 45)
+#define RADV_WDDM2_HEAP_START          0x0000000200000000ull
+#define RADV_WDDM2_32BIT_HEAP_START    0x0000000100000000ull
+#define RADV_WDDM2_REPLAY_HEAP_SIZE    (4ull << 32)
+#define RADV_WDDM2_GFX9_PRT_CONTROL_BIT 46
+#define RADV_WDDM2_GFX9_REPLAY_HEAP_START (1ull << 45)
+#define RADV_WDDM2_GFX6_VA_BITS        40
+/* GFX9 names kept for the code paths that only run with an alias view (sparse, GFX9+). */
+#define RADV_WDDM2_PRT_CONTROL_BIT     RADV_WDDM2_GFX9_PRT_CONTROL_BIT
+#define RADV_WDDM2_PRT_CONTROL_MASK    (1ull << RADV_WDDM2_PRT_CONTROL_BIT)
+#define RADV_WDDM2_REPLAY_HEAP_START   RADV_WDDM2_GFX9_REPLAY_HEAP_START
 
 struct radv_wddm2_bo {
    struct radeon_winsys_bo base;

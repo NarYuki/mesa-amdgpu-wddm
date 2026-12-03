@@ -449,11 +449,11 @@ radv_wddm2_reserve_va_range(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *
       min = RADV_WDDM2_32BIT_HEAP_START;
       max = RADV_WDDM2_HEAP_START;
    } else if (flags & RADEON_FLAG_REPLAYABLE) {
-      min = RADV_WDDM2_REPLAY_HEAP_START;
-      max = min + (4ull << 32);
+      min = ws->va.replay_start;
+      max = ws->va.replay_end;
    } else {
       min = RADV_WDDM2_HEAP_START;
-      max = RADV_WDDM2_REPLAY_HEAP_START;
+      max = ws->va.replay_start;
    }
 
    if (address && (address < min || address >= max || reserved_size > max - address))
@@ -547,7 +547,10 @@ static bool
 radv_wddm2_init_sparse_alias(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo)
 {
    const uint64_t low = bo->base.va;
-   const uint64_t high = low | RADV_WDDM2_PRT_CONTROL_MASK;
+   const uint64_t high = low | ws->va.prt_mask;
+
+   if (!ws->va.prt_mask)
+      return false; /* GFX6-8: no alias view (sparse is not exposed there) */
    D3DDDI_RESERVEGPUVIRTUALADDRESS reserve = {
       .hAdapter = ws->adapter_h,
       .BaseAddress = high,
@@ -626,7 +629,7 @@ radv_wddm2_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned 
       result = radv_wddm2_init_null_prt_bo(ws);
       if (result != VK_SUCCESS)
          goto error_va_reserve;
-      address &= ~RADV_WDDM2_PRT_CONTROL_MASK;
+      address &= ~ws->va.prt_mask;
    }
    bo->base.va = radv_wddm2_reserve_va_range(ws, bo, size, alignment, flags, address);
    if (bo->base.va == 0) {
@@ -706,8 +709,7 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
       return VK_ERROR_UNKNOWN;
    if (ws->bc250 && cpu_ptr)
       return VK_ERROR_FEATURE_NOT_PRESENT;
-   if (address && (address >= RADV_WDDM2_PRT_CONTROL_MASK ||
-                   size > RADV_WDDM2_PRT_CONTROL_MASK - address))
+   if (address && (address >= ws->va.limit || size > ws->va.limit - address))
       return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
 
    bo = radv_wddm2_bo_struct_alloc(ws);
@@ -828,10 +830,10 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
 
    D3DGPU_VIRTUAL_ADDRESS min = flags & RADEON_FLAG_32BIT ? RADV_WDDM2_32BIT_HEAP_START : RADV_WDDM2_HEAP_START;
    if (flags & RADEON_FLAG_REPLAYABLE)
-      min = RADV_WDDM2_REPLAY_HEAP_START;
-   D3DGPU_VIRTUAL_ADDRESS max = flags & RADEON_FLAG_32BIT ? RADV_WDDM2_HEAP_START : RADV_WDDM2_REPLAY_HEAP_START;
+      min = ws->va.replay_start;
+   D3DGPU_VIRTUAL_ADDRESS max = flags & RADEON_FLAG_32BIT ? RADV_WDDM2_HEAP_START : ws->va.replay_start;
    if (flags & RADEON_FLAG_REPLAYABLE)
-      max = RADV_WDDM2_REPLAY_HEAP_START + (4ull << 32);
+      max = ws->va.replay_end;
    D3DDDI_MAPGPUVIRTUALADDRESS map = {
       .hPagingQueue = ws->paging_queue_h,
       .BaseAddress = address, //0, //bo->base.va == 0x100002000 ? 0 : bo->base.va,
@@ -1147,7 +1149,12 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
          goto error_import;
       }
       bo->base.size = align64(surface.size, 4096); /* KMD ROUND_TO_PAGES(Size) */
-      bo->md.u.gfx9.swizzle_mode = 0; /* radv_patch_surface_from_metadata: linear */
+      /* radv_patch_surface_from_metadata: linear (GFX9+: swizzle 0; GFX6-8: legacy LINEAR = 0) */
+      bo->md.u.gfx9.swizzle_mode = 0;
+      if (ws->gpu_info.gfx_level < GFX9) {
+         bo->md.u.legacy.microtile = RADEON_LAYOUT_LINEAR;
+         bo->md.u.legacy.macrotile = RADEON_LAYOUT_LINEAR;
+      }
       bo->md.metadata_type = RADEON_METADATA_TYPE_KMW;
       bo->md.kmw.pitch_bytes = surface.pitch;
       bo->md.kmw.surf_size = surface.size;
@@ -1155,7 +1162,15 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
       struct alloc_entry *entry = (struct alloc_entry *)((uint8_t *)pdata + sizeof(struct alloc_header));
       struct alloc_surf *surf = (struct alloc_surf *)((uint8_t *)entry + sizeof(struct alloc_entry));
       bo->base.size = entry->bo_info.phys_size;
-      bo->md.u.gfx9.swizzle_mode = surf->swizzle_mode;
+      if (ws->gpu_info.gfx_level >= GFX9) {
+         bo->md.u.gfx9.swizzle_mode = surf->swizzle_mode;
+      } else {
+         /* GFX6-8 read md.u.legacy (radv_patch_surface_from_metadata), which shares storage with
+          * gfx9.swizzle_mode. The KMD describes these surfaces as linear (swizzle 0x20), so say
+          * linear in the legacy terms rather than alias a GFX9 swizzle code into microtile. */
+         bo->md.u.legacy.microtile = RADEON_LAYOUT_LINEAR;
+         bo->md.u.legacy.macrotile = RADEON_LAYOUT_LINEAR;
+      }
       bo->md.metadata_type = RADEON_METADATA_TYPE_KMW;
       bo->md.kmw.pitch_bytes = surf->width;
       bo->md.kmw.surf_size = surf->slice_size;
@@ -1165,7 +1180,7 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
    D3DDDI_MAPGPUVIRTUALADDRESS map = {
       .hPagingQueue = ws->paging_queue_h,
       .MinimumAddress = RADV_WDDM2_HEAP_START,
-      .MaximumAddress = RADV_WDDM2_REPLAY_HEAP_START,
+      .MaximumAddress = ws->va.replay_start,
       .hAllocation = bo->base.handle,
       .Protection = {
          .Write = 1,
@@ -3208,8 +3223,8 @@ radv_wddm2_virtual_bo_map(struct radv_wddm2_winsys *ws, struct radv_wddm2_ctx *c
    VkResult result = radv_wddm2_virtual_bind_append(ctx, ip_type, parent->base.va, &op);
    if (result != VK_SUCCESS || !parent->emulate_sparse_residency)
       return result;
-   op.MapProtect.BaseAddress &= ~RADV_WDDM2_PRT_CONTROL_MASK;
-   return radv_wddm2_virtual_bind_append(ctx, ip_type, parent->base.va & ~RADV_WDDM2_PRT_CONTROL_MASK, &op);
+   op.MapProtect.BaseAddress &= ~parent->ws->va.prt_mask;
+   return radv_wddm2_virtual_bind_append(ctx, ip_type, parent->base.va & ~parent->ws->va.prt_mask, &op);
 }
 
 static VkResult
@@ -3229,7 +3244,7 @@ radv_wddm2_virtual_bo_unmap(struct radv_wddm2_winsys *ws, struct radv_wddm2_ctx 
    if (result != VK_SUCCESS || !parent->emulate_sparse_residency)
       return result;
 
-   uint64_t va = (parent->base.va & ~RADV_WDDM2_PRT_CONTROL_MASK) + offset;
+   uint64_t va = (parent->base.va & ~ws->va.prt_mask) + offset;
    while (size) {
       const uint64_t bytes = MIN2(size, ws->null_prt.bo->size);
       op = (D3DDDI_UPDATEGPUVIRTUALADDRESS_OPERATION){
@@ -3242,7 +3257,7 @@ radv_wddm2_virtual_bo_unmap(struct radv_wddm2_winsys *ws, struct radv_wddm2_ctx 
             .DriverProtection = 1,
          },
       };
-      result = radv_wddm2_virtual_bind_append(ctx, ip_type, parent->base.va & ~RADV_WDDM2_PRT_CONTROL_MASK, &op);
+      result = radv_wddm2_virtual_bind_append(ctx, ip_type, parent->base.va & ~ws->va.prt_mask, &op);
       if (result != VK_SUCCESS)
          return result;
       size -= bytes;
@@ -3308,7 +3323,7 @@ radv_wddm2_bo_from_hosted(struct radeon_winsys *rws, void *identity, uint32_t al
    struct radv_wddm2_winsys *ws=radv_wddm2_winsys(rws);
    if (!ws->host.dispatch || identity!=ws->host.identity || !allocation || !va || !size ||
        (flags & ~BC250_HOST_IMPORT_KNOWN_FLAGS) ||
-       (va & 4095) || (size & 4095) || va>=RADV_WDDM2_PRT_CONTROL_MASK || size>RADV_WDDM2_PRT_CONTROL_MASK-va)
+       (va & 4095) || (size & 4095) || va>=ws->va.limit || size>ws->va.limit-va)
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    struct radv_wddm2_bo *bo=radv_wddm2_bo_struct_alloc(ws);
    if (!bo) return VK_ERROR_OUT_OF_HOST_MEMORY;
