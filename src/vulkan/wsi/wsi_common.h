@@ -55,6 +55,8 @@ struct driOptionCache;
 
 #define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_METAL + 1)
 
+struct wsi_swapchain;
+
 struct wsi_device {
    /* Allocator for the instance */
    VkAllocationCallbacks instance_alloc;
