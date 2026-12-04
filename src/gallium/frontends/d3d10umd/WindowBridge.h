@@ -41,7 +41,7 @@ long WindowBridgePresentAsync(void *Window, unsigned Width, unsigned Height);
 void WindowBridgePace(unsigned SyncInterval);
 
 /* TRUE on the thread that is creating a bridge device right now: CreateDevice marks that device. */
-int WindowBridgeCreatingDevice(void);
+__declspec(dllexport) int WindowBridgeCreatingDevice(void);
 
 #ifdef __cplusplus
 }
