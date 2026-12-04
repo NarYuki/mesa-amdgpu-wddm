@@ -129,8 +129,10 @@ MapAndImport(Device *device, Resource *res, D3DKMT_HANDLE allocation, const Lb7a
    map.Protection.Write = 1;
    hr = device->KTCallbacks.pfnMapGpuVirtualAddressCb(device->hDevice, &map);
    DebugPrintf("wddm-surface: MapGpuVa %08lx va %llx\n", hr, (unsigned long long)map.VirtualAddress);
-   if (FAILED(hr) && hr != E_PENDING)
+   if (FAILED(hr) && hr != E_PENDING) {
+      D3D10UmdErrorPrintf("surface import: MapGpuVirtualAddress %08lx (%llu bytes)\n", (unsigned long)hr, (unsigned long long)bytes);
       return hr;
+   }
    UINT64 fence = map.PagingFenceValue;
 
    D3DDDI_MAKERESIDENT mr = {};
@@ -138,13 +140,17 @@ MapAndImport(Device *device, Resource *res, D3DKMT_HANDLE allocation, const Lb7a
    mr.NumAllocations = 1;
    mr.AllocationList = &allocation;
    hr = device->KTCallbacks.pfnMakeResidentCb(device->hDevice, &mr);
-   if (FAILED(hr) && hr != E_PENDING)
+   if (FAILED(hr) && hr != E_PENDING) {
+      D3D10UmdErrorPrintf("surface import: MakeResident %08lx (%llu bytes)\n", (unsigned long)hr, (unsigned long long)bytes);
       return hr;
+   }
    if (mr.PagingFenceValue > fence)
       fence = mr.PagingFenceValue;
    hr = WaitPaging(device, fence);
-   if (FAILED(hr))
+   if (FAILED(hr)) {
+      D3D10UmdErrorPrintf("surface import: paging fence %llu: %08lx\n", (unsigned long long)fence, (unsigned long)hr);
       return hr;
+   }
 
    struct amdgpu_wddm_import im = {};
    im.allocation = allocation;
@@ -176,8 +182,11 @@ MapAndImport(Device *device, Resource *res, D3DKMT_HANDLE allocation, const Lb7a
 
    struct pipe_screen *screen = device->pipe->screen;
    struct pipe_resource *tex = screen->resource_from_handle(screen, &templ, &wh, 0);
-   if (!tex)
+   if (!tex) {
+      D3D10UmdErrorPrintf("surface import: the screen refused %ux%u format %u pitch %u, %llu bytes at %llx\n", lb.width, lb.height,
+                          (unsigned)format, lb.pitch, (unsigned long long)bytes, (unsigned long long)map.VirtualAddress);
       return E_OUTOFMEMORY;
+   }
 
    if (res->wddmShared && device->numSharedTextures < ARRAY_SIZE(device->sharedTextures))
       device->sharedTextures[device->numSharedTextures++] = tex;
