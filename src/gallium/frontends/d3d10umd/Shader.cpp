@@ -1273,6 +1273,12 @@ CreateShaderResourceView(
    struct pipe_sampler_view desc;
    memset(&desc, 0, sizeof desc);
    resource = CastPipeResource(pCreateSRView->hDrvResource);
+   if (!resource) {
+      /* a resource whose creation or opening failed (video memory): an error to the runtime, not a fault here */
+      memset(pSRView, 0, sizeof *pSRView);
+      SetError(hDevice, E_OUTOFMEMORY);
+      return;
+   }
    format = FormatTranslate(pCreateSRView->Format, false);
 
    u_sampler_view_default_template(&desc,
@@ -1358,6 +1364,12 @@ CreateShaderResourceView1(
    struct pipe_sampler_view desc;
    memset(&desc, 0, sizeof desc);
    resource = CastPipeResource(pCreateSRView->hDrvResource);
+   if (!resource) {
+      /* a resource whose creation or opening failed (video memory): an error to the runtime, not a fault here */
+      memset(pSRView, 0, sizeof *pSRView);
+      SetError(hDevice, E_OUTOFMEMORY);
+      return;
+   }
    format = FormatTranslate(pCreateSRView->Format, false);
 
    u_sampler_view_default_template(&desc,

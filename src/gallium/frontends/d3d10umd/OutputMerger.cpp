@@ -85,6 +85,12 @@ CreateRenderTargetView(
 
    struct pipe_resource *resource = CastPipeResource(pCreateRenderTargetView->hDrvResource);
    RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
+   if (!resource) {
+      /* a resource whose creation or opening failed (video memory): an error to the runtime, not a fault here */
+      memset(pRTView, 0, sizeof *pRTView);
+      SetError(hDevice, E_OUTOFMEMORY);
+      return;
+   }
 
    struct pipe_surface desc;
 
@@ -300,6 +306,12 @@ CreateDepthStencilView(
 
    struct pipe_resource *resource = CastPipeResource(pCreateDepthStencilView->hDrvResource);
    DepthStencilView *pDSView = CastDepthStencilView(hDepthStencilView);
+   if (!resource) {
+      /* a resource whose creation or opening failed (video memory): an error to the runtime, not a fault here */
+      memset(pDSView, 0, sizeof *pDSView);
+      SetError(hDevice, E_OUTOFMEMORY);
+      return;
+   }
 
    struct pipe_surface desc;
 
