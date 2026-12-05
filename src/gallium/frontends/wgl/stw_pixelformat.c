@@ -81,9 +81,15 @@ stw_pf_color[] = {
    /* alpha */
    { PIPE_FORMAT_B8G8R8A8_UNORM,     { 8,  8,  8,  8}, {16,  8,  0, 24} },
    { PIPE_FORMAT_A8R8G8B8_UNORM,     { 8,  8,  8,  8}, { 8, 16, 24,  0} },
+#if 0 /* ps4gpu, see below */
    /* HDR bit depths */
    { PIPE_FORMAT_R16G16B16A16_FLOAT, {16, 16, 16, 16}, { 0, 16, 32, 48 }},
    { PIPE_FORMAT_R10G10B10A2_UNORM,  {10, 10, 10,  2}, { 0, 10, 20, 30} },
+#endif
+   /* ps4gpu: no HDR window formats. The window bridge presents B8G8R8A8, so they bought nothing, and a program
+    * that asks for "the most colour bits there are" got a 64-bit float window no vendor driver hands out:
+    * Cinebench R15 (WGL_COLOR_BITS_ARB 64, WGL_ALPHA_BITS_ARB 16) took format 249 and its reference image test
+    * then ended with "There was an error in the OpenGL Reference image test" (2026-12-05). */
 };
 
 static const struct stw_pf_color_info
