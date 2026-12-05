@@ -201,6 +201,7 @@ struct Resource
     * the resource itself (shared, primary, opened) or as its present copy target. */
    HANDLE hRTResource;
    D3DKMT_HANDLE wddmAllocation;
+   D3DKMT_HANDLE wddmKmResource; /* of a surface this UMD allocated: what pfnDeallocateCb takes */
    UINT64 wddmVa, wddmBytes;
    UINT wddmPitch;
    BOOL wddmOwned;

@@ -245,6 +245,7 @@ WddmCreateSurface(Device *device, Resource *res, const struct pipe_resource *tem
       return hr;
    }
    res->wddmOwned = TRUE;
+   res->wddmKmResource = alloc.hKMResource;
    res->wddmShared = shared;
    res->wddmPitch = lb.pitch;
    hr = MapAndImport(device, res, info.hAllocation, lb, templ->format, templ);
@@ -321,6 +322,29 @@ WddmReleaseSurface(Device *device, Resource *res)
       f.Size = res->wddmBytes;
       device->KTCallbacks.pfnFreeGpuVirtualAddressCb(device->hDevice, &f);
    }
+   /* An allocation this UMD made with pfnAllocateCb is this UMD's to give back, also when it belongs to a runtime
+    * resource: the runtime destroys its resource object and does not deallocate for the driver. Without this every
+    * surface stayed committed until its device went, and the compositor's device never goes: dwm.exe's dedicated
+    * memory grew by one 1920x1080 primary (8 MiB) with every window that came and went (132 -> 173 -> 179 MiB over
+    * eight short test windows, measured 2026-12-05) until the local segment was full, and then the compositor
+    * exited with 0xC00001AD or an application's picture stopped. A surface opened from another process
+    * (wddmOwned FALSE) is the runtime's to close. */
+   if (res->wddmOwned && device->KTCallbacks.pfnDeallocateCb && (res->hRTResource || res->wddmAllocation)) {
+      D3DDDICB_DEALLOCATE d = {};
+      D3DKMT_HANDLE handle = res->wddmAllocation;
+      if (res->hRTResource) {
+         d.hResource = res->hRTResource;       /* every allocation of the runtime's resource */
+      } else {
+         d.NumAllocations = 1;
+         d.HandleList = &handle;
+      }
+      HRESULT hr = device->KTCallbacks.pfnDeallocateCb(device->hDevice, &d);
+      if (FAILED(hr))
+         D3D10UmdErrorPrintf("ReleaseSurface: pfnDeallocateCb %08lx (resource %x allocation %x)\n", (unsigned long)hr,
+                             res->wddmKmResource, res->wddmAllocation);
+   }
+   res->wddmOwned = FALSE;
+   res->wddmKmResource = 0;
    res->wddmVa = 0;
    res->wddmAllocation = 0;
 }
