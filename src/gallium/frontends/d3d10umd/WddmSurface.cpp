@@ -343,8 +343,7 @@ WddmReleaseSurface(Device *device, Resource *res)
       ev.NumAllocations = 1;
       ev.AllocationList = &handle;
       HRESULT hr = device->KTCallbacks.pfnEvictCb(device->hDevice, &ev);
-      if (FAILED(hr))
-         D3D10UmdErrorPrintf("ReleaseSurface: pfnEvictCb %08lx (allocation %x)\n", (unsigned long)hr, handle);
+      (void)hr;   /* refused for a primary; the deallocation below is what gives that one back */
    }
    if (res->wddmVa && device->KTCallbacks.pfnFreeGpuVirtualAddressCb) {
       D3DDDICB_FREEGPUVIRTUALADDRESS f = {};
@@ -359,7 +358,11 @@ WddmReleaseSurface(Device *device, Resource *res)
     * eight short test windows, measured 2026-12-05) until the local segment was full, and then the compositor
     * exited with 0xC00001AD or an application's picture stopped. A surface opened from another process
     * (wddmOwned FALSE) is the runtime's to close. */
-   if (res->wddmOwned && device->KTCallbacks.pfnDeallocateCb && (res->hRTResource || res->wddmAllocation)) {
+   /* An opened surface as well: the eviction above is refused for a primary (88760870), so the residency this
+    * device took at the import stayed, and with it the allocation, after its owner was gone: one 1920x1080 primary
+    * (8 MiB) for every exclusive fullscreen session and the buffers of every flip-model swap chain stayed in the
+    * compositor's name. Deallocating the opened resource closes this device's handle, residency included. */
+   if (device->KTCallbacks.pfnDeallocateCb && (res->hRTResource || res->wddmAllocation)) {
       D3DDDICB_DEALLOCATE d = {};
       D3DKMT_HANDLE handle = res->wddmAllocation;
       if (res->hRTResource) {
@@ -369,7 +372,7 @@ WddmReleaseSurface(Device *device, Resource *res)
          d.HandleList = &handle;
       }
       HRESULT hr = device->KTCallbacks.pfnDeallocateCb(device->hDevice, &d);
-      if (FAILED(hr))
+      if (FAILED(hr) && res->wddmOwned)
          D3D10UmdErrorPrintf("ReleaseSurface: pfnDeallocateCb %08lx (resource %x allocation %x)\n", (unsigned long)hr,
                              res->wddmKmResource, res->wddmAllocation);
    }
