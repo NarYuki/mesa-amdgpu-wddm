@@ -267,6 +267,9 @@ struct ib_slot {
    struct amdgpu_wddm_fence *fence;
 };
 
+#define CS_BO_HASH_BITS 14
+#define CS_BO_HASH_SIZE (1u << CS_BO_HASH_BITS)
+
 struct amdgpu_wddm_cs {
    struct amdgpu_wddm_winsys *ws;
    struct amdgpu_wddm_ctx *ctx;
@@ -277,6 +280,10 @@ struct amdgpu_wddm_cs {
 
    struct amdgpu_wddm_bo **bos;
    unsigned num_bos, max_bos;
+   /* Where a buffer is in bos, by a hash of its address (-1: no buffer with this hash is in the list), as the
+    * hash list of the Linux winsys. Without it a buffer that is not in the list yet was looked for by walking
+    * the whole list: a frame of 8000 draws from 8000 vertex buffers spent 57 % of the driver's time there. */
+   int32_t bo_hash[CS_BO_HASH_SIZE];
 
    struct amdgpu_wddm_fence *next_fence; /* handed out by cs_get_next_fence */
    struct ib_slot slots[IB_SLOTS];
@@ -308,6 +315,7 @@ cs_create(struct radeon_cmdbuf *rcs, struct radeon_winsys_ctx *rctx, enum amd_ip
    ctx_ref(&cs->ctx, ctx);
    cs->ip_type = ip_type;
    cs->id = __atomic_fetch_add(&cs_next_id, 1, __ATOMIC_RELAXED);
+   memset(cs->bo_hash, 0xff, sizeof(cs->bo_hash));
    cs->flush = flush;
    cs->flush_ctx = flush_ctx;
 
@@ -323,9 +331,17 @@ cs_create(struct radeon_cmdbuf *rcs, struct radeon_winsys_ctx *rctx, enum amd_ip
    return true;
 }
 
+static inline unsigned
+cs_bo_hash(const struct amdgpu_wddm_bo *bo)
+{
+   return (unsigned)(((uintptr_t)bo >> 6) * 2654435761u) >> (32 - CS_BO_HASH_BITS);
+}
+
 static void
 cs_clear_buffers(struct amdgpu_wddm_cs *cs)
 {
+   if (cs->num_bos)
+      memset(cs->bo_hash, 0xff, sizeof(cs->bo_hash));
    for (unsigned i = 0; i < cs->num_bos; i++) {
       struct pb_buffer_lean *b = &cs->bos[i]->base;
       cs->bos[i]->cs_id = 0;
@@ -363,9 +379,17 @@ cs_lookup_buffer(struct radeon_cmdbuf *rcs, struct pb_buffer_lean *buf)
    struct amdgpu_wddm_bo *bo = amdgpu_wddm_bo(buf);
    if (bo->cs_id == cs->id && bo->cs_index < cs->num_bos && cs->bos[bo->cs_index] == bo)
       return bo->cs_index;
+   const int32_t hint = cs->bo_hash[cs_bo_hash(bo)];
+   if (hint < 0)
+      return -1;                       /* nothing with this hash was added: not in the list */
+   if ((unsigned)hint < cs->num_bos && cs->bos[hint] == bo)
+      return hint;
+   /* Another buffer with the same hash was added last: the list itself decides. */
    for (unsigned i = 0; i < cs->num_bos; i++)
-      if (cs->bos[i] == bo)
+      if (cs->bos[i] == bo) {
+         cs->bo_hash[cs_bo_hash(bo)] = (int32_t)i;
          return i;
+      }
    return -1;
 }
 
@@ -391,6 +415,7 @@ cs_add_buffer(struct radeon_cmdbuf *rcs, struct pb_buffer_lean *buf, unsigned us
    bo->cs_id = cs->id;
    bo->cs_index = cs->num_bos;
    cs->bos[cs->num_bos] = bo;
+   cs->bo_hash[cs_bo_hash(bo)] = (int32_t)cs->num_bos;
    if (bo->initial_domain & RADEON_DOMAIN_VRAM)
       rcs->used_vram_kb += buf->size / 1024;
    else
