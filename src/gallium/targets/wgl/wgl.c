@@ -118,29 +118,102 @@ radeonsi_wddm_bridge(void)
    return fn;
 }
 
+/* Frames reach the window on a thread of their own.
+ *
+ * The D3D driver's bridge reads the frame on its own context, so the copy into the stage texture must have ended
+ * before the bridge is called, and the bridge's own Present waits for its blit as well. Done on the application's
+ * thread (as this was until 2026-12-05) that made every SwapBuffers a glFinish plus a synchronous Present: the
+ * processor could not start the next frame while the GPU drew this one, so a frame cost the sum of the two instead
+ * of the larger. Minecraft ran at about 30 frames a second with the GPU 42 % busy and no core full.
+ *
+ * Now SwapBuffers copies the frame into one of two stage textures, submits, and hands texture and fence to the
+ * presenter thread, which waits for the fence and calls the bridge. Two frames may be on their way; a third waits
+ * for the oldest (the semaphore), so the application is never more than two frames ahead of the screen. A stage
+ * texture is reused only after its frame was presented, and a size change waits for both to be idle first: the
+ * bridge reads a stage by its GPU address, which must not go away under it. */
+#define WDDM_STAGES 2
+struct wddm_frame {
+   struct pipe_resource *stage;
+   struct pipe_fence_handle *fence;
+   HWND window;
+   uint64_t va;
+   unsigned pitch;
+};
+static struct {
+   struct pipe_screen *screen;
+   wgl_bridge_fn bridge;
+   struct pipe_resource *stage[WDDM_STAGES];
+   struct wddm_frame queue[WDDM_STAGES];
+   unsigned produced, consumed;
+   HANDLE idle, work, thread;      /* idle: stage textures free to fill; work: frames queued */
+} wddm_presenter;
+
+static DWORD WINAPI
+radeonsi_wddm_presenter(void *unused)
+{
+   (void)unused;
+   for (;;) {
+      struct wddm_frame *f;
+
+      WaitForSingleObject(wddm_presenter.work, INFINITE);
+      f = &wddm_presenter.queue[wddm_presenter.consumed % WDDM_STAGES];
+      if (f->fence) {
+         wddm_presenter.screen->fence_finish(wddm_presenter.screen, NULL, f->fence, 2000ull * 1000 * 1000);
+         wddm_presenter.screen->fence_reference(wddm_presenter.screen, &f->fence, NULL);
+      }
+      wddm_presenter.bridge(f->window, f->va, f->stage->width0, f->stage->height0, f->pitch, 0, 0);
+      wddm_presenter.consumed++;
+      ReleaseSemaphore(wddm_presenter.idle, 1, NULL);
+   }
+   return 0;
+}
+
 static void
 radeonsi_wddm_present(struct pipe_screen *screen, struct pipe_context *ctx, struct pipe_resource *res, HDC hDC)
 {
    static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
-   static struct pipe_resource *stage;
    static struct pipe_context *own;
    HWND window = WindowFromDC(hDC);
    wgl_bridge_fn bridge = radeonsi_wddm_bridge();
    struct pipe_fence_handle *fence = NULL;
+   struct pipe_resource *stage;
    struct pipe_blit_info blit;
+   struct wddm_frame *frame;
    uint64_t va;
-   unsigned pitch;
+   unsigned pitch, slot;
 
    if (!window || !bridge || !res)
       return;
    simple_mtx_lock(&lock);
+   if (!wddm_presenter.thread) {
+      wddm_presenter.screen = screen;
+      wddm_presenter.bridge = bridge;
+      wddm_presenter.idle = CreateSemaphoreA(NULL, WDDM_STAGES, WDDM_STAGES, NULL);
+      wddm_presenter.work = CreateSemaphoreA(NULL, 0, WDDM_STAGES, NULL);
+      wddm_presenter.thread = CreateThread(NULL, 0, radeonsi_wddm_presenter, NULL, 0, NULL);
+   }
+   if (!wddm_presenter.thread || !wddm_presenter.idle || !wddm_presenter.work) {
+      simple_mtx_unlock(&lock);
+      return;
+   }
    if (!ctx) {
       if (!own)
          own = screen->context_create(screen, NULL, 0);
       ctx = own;
    }
-   if (stage && (stage->width0 != res->width0 || stage->height0 != res->height0))
-      pipe_resource_reference(&stage, NULL);
+   /* A stage texture to fill: at most WDDM_STAGES frames are outstanding. */
+   WaitForSingleObject(wddm_presenter.idle, INFINITE);
+   slot = wddm_presenter.produced % WDDM_STAGES;
+   stage = wddm_presenter.stage[slot];
+   if (stage && (stage->width0 != res->width0 || stage->height0 != res->height0)) {
+      /* The size changed: every outstanding frame first (the other tokens), then the textures go. */
+      for (unsigned i = 1; i < WDDM_STAGES; i++)
+         WaitForSingleObject(wddm_presenter.idle, INFINITE);
+      for (unsigned i = 0; i < WDDM_STAGES; i++)
+         pipe_resource_reference(&wddm_presenter.stage[i], NULL);
+      ReleaseSemaphore(wddm_presenter.idle, WDDM_STAGES - 1, NULL);
+      stage = NULL;
+   }
    if (!stage) {
       struct pipe_resource templ;
 
@@ -152,9 +225,9 @@ radeonsi_wddm_present(struct pipe_screen *screen, struct pipe_context *ctx, stru
       templ.depth0 = 1;
       templ.array_size = 1;
       templ.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR;
-      stage = screen->resource_create(screen, &templ);
+      stage = wddm_presenter.stage[slot] = screen->resource_create(screen, &templ);
    }
-   if (ctx && stage) {
+   if (ctx && stage && radeonsi_wddm_resource_linear(stage, &va, &pitch)) {
       memset(&blit, 0, sizeof blit);
       blit.src.resource = res;
       blit.src.format = res->format;
@@ -165,15 +238,19 @@ radeonsi_wddm_present(struct pipe_screen *screen, struct pipe_context *ctx, stru
       blit.mask = PIPE_MASK_RGBA;
       blit.filter = PIPE_TEX_FILTER_NEAREST;
       ctx->blit(ctx, &blit);
-      /* The D3D driver reads the texture on its own context: the copy must have ended. */
+      /* The D3D driver reads the texture on its own context: the copy must have ended, which the presenter
+       * thread waits for. The swap interval is the frontend's (stw_framebuffer.c waits itself). */
       ctx->flush(ctx, &fence, 0);
-      if (fence) {
-         screen->fence_finish(screen, NULL, fence, 2000ull * 1000 * 1000);
-         screen->fence_reference(screen, &fence, NULL);
-      }
-      /* The swap interval is the frontend's (stw_framebuffer.c waits itself). */
-      if (radeonsi_wddm_resource_linear(stage, &va, &pitch))
-         bridge(window, va, stage->width0, stage->height0, pitch, 0, 0);
+      frame = &wddm_presenter.queue[slot];
+      frame->stage = stage;
+      frame->fence = fence;
+      frame->window = window;
+      frame->va = va;
+      frame->pitch = pitch;
+      wddm_presenter.produced++;
+      ReleaseSemaphore(wddm_presenter.work, 1, NULL);
+   } else {
+      ReleaseSemaphore(wddm_presenter.idle, 1, NULL);
    }
    simple_mtx_unlock(&lock);
 }
