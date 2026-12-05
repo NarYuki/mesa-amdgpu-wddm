@@ -142,7 +142,20 @@ mesa_log_init_once(void)
 
    mesa_log_file = stderr;
 
-#if !DETECT_OS_WINDOWS
+#if DETECT_OS_WINDOWS
+   /* ps4gpu: MESA_LOG_FILE on Windows too. An application without a console has no stderr to read, and a GL error
+    * of a closed-source program (Cinebench's reference image test) is otherwise invisible. */
+   {
+      const char *log_file = os_get_option("MESA_LOG_FILE");
+      FILE *fp = log_file ? fopen(log_file, "a") : NULL;
+
+      if (fp) {
+         setvbuf(fp, NULL, _IONBF, 0);
+         mesa_log_file = fp;
+         mesa_log_control |= MESA_LOG_CONTROL_FILE;
+      }
+   }
+#else
    if (__normal_user()) {
       FILE *fp = NULL;
 

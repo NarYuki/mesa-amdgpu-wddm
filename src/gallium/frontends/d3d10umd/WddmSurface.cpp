@@ -100,6 +100,17 @@ EnsurePagingQueue(Device *device)
    return S_OK;
 }
 
+/* C:\ps4gpu-route\surface-trace exists when the process starts: every surface import and release goes to the
+ * process's umd-errors file (the compositor has no environment of its own to set). Asked once a process. */
+static bool
+SurfaceTrace(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = getenv("PS4_SURFACE_TRACE") || GetFileAttributesA("C:\\ps4gpu-route\\surface-trace") != INVALID_FILE_ATTRIBUTES;
+   return on > 0;
+}
+
 static HRESULT
 WaitPaging(Device *device, UINT64 value)
 {
@@ -190,6 +201,10 @@ MapAndImport(Device *device, Resource *res, D3DKMT_HANDLE allocation, const Lb7a
 
    if (res->wddmShared && device->numSharedTextures < ARRAY_SIZE(device->sharedTextures))
       device->sharedTextures[device->numSharedTextures++] = tex;
+   if (SurfaceTrace())
+      D3D10UmdErrorPrintf("TRACE import res %p alloc %x %ux%u bytes %llu owned %d shared %d va %llx\n", (void *)res, allocation,
+                          lb.width, lb.height, (unsigned long long)bytes, (int)res->wddmOwned, (int)res->wddmShared,
+                          (unsigned long long)map.VirtualAddress);
    res->wddmAllocation = allocation;
    res->wddmVa = map.VirtualAddress;
    res->wddmBytes = bytes;
@@ -290,6 +305,10 @@ WddmOpenSurface(Device *device, Resource *res, const D3D10DDIARG_OPENRESOURCE *o
 void
 WddmReleaseSurface(Device *device, Resource *res)
 {
+   if (SurfaceTrace())
+      D3D10UmdErrorPrintf("TRACE release res %p alloc %x bytes %llu owned %d shared %d refs %d\n", (void *)res,
+                          res->wddmAllocation, (unsigned long long)res->wddmBytes, (int)res->wddmOwned, (int)res->wddmShared,
+                          res->wddmSurface ? (int)res->wddmSurface->reference.count : -1);
    for (unsigned i = 0; i < device->numSharedTextures; i++)
       if (device->sharedTextures[i] == res->wddmSurface) {
          device->sharedTextures[i] = device->sharedTextures[--device->numSharedTextures];
@@ -314,8 +333,19 @@ WddmReleaseSurface(Device *device, Resource *res)
       }
    }
    pipe_resource_reference(&res->wddmSurface, NULL);
-   /* The runtime destroys the allocations of its resource (pfnDeallocateCb is for allocations
-    * made without a runtime resource); only the VA mapping is ours to free. */
+   /* MapAndImport made the allocation resident on this device, and that is a reference of its own: it is given
+    * back first, as the winsys does for its own buffers (Evict, FreeGpuVirtualAddress, destroy). Without it an
+    * allocation the compositor had opened from a window's process stayed committed in the compositor's name after
+    * the window and its process were gone (1.3 to 1.5 MiB a 640x480 window, measured 2026-12-05). */
+   if (res->wddmAllocation && device->KTCallbacks.pfnEvictCb) {
+      D3DDDICB_EVICT ev = {};
+      D3DKMT_HANDLE handle = res->wddmAllocation;
+      ev.NumAllocations = 1;
+      ev.AllocationList = &handle;
+      HRESULT hr = device->KTCallbacks.pfnEvictCb(device->hDevice, &ev);
+      if (FAILED(hr))
+         D3D10UmdErrorPrintf("ReleaseSurface: pfnEvictCb %08lx (allocation %x)\n", (unsigned long)hr, handle);
+   }
    if (res->wddmVa && device->KTCallbacks.pfnFreeGpuVirtualAddressCb) {
       D3DDDICB_FREEGPUVIRTUALADDRESS f = {};
       f.BaseAddress = res->wddmVa;
