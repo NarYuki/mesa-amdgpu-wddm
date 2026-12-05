@@ -294,6 +294,24 @@ WddmReleaseSurface(Device *device, Resource *res)
          device->sharedTextures[i] = device->sharedTextures[--device->numSharedTextures];
          break;
       }
+   /* The GPU may still be told to use this surface: draws that the context has not submitted yet, and
+    * submitted jobs that have not run. The imported buffer does not own the mapping (the winsys frees an
+    * imported buffer's record and nothing else), so freeing the address range here took the pages away
+    * under those jobs: the job faulted in the GPU's memory controller (VM fault at an address VidMm had
+    * assigned, below the winsys heap) and the engine never came back (VIDEO_TDR_FAILURE under Minecraft,
+    * osu! and a browser, 2026-12-05; the compositor releases a window's surface whenever a window closes
+    * or is resized, the window bridge whenever its window is). So everything that can name the surface is
+    * submitted and finished first. A surface is released when a window goes, not once a frame. */
+   if (res->wddmVa && device->pipe) {
+      struct pipe_context *pipe = device->pipe;
+      struct pipe_fence_handle *fence = NULL;
+      pipe->flush(pipe, &fence, 0);
+      if (fence) {
+         if (!pipe->screen->fence_finish(pipe->screen, NULL, fence, 2000ull * 1000 * 1000))
+            D3D10UmdErrorPrintf("ReleaseSurface: the work on a surface did not end in 2 s, its address is freed anyway\n");
+         pipe->screen->fence_reference(pipe->screen, &fence, NULL);
+      }
+   }
    pipe_resource_reference(&res->wddmSurface, NULL);
    /* The runtime destroys the allocations of its resource (pfnDeallocateCb is for allocations
     * made without a runtime resource); only the VA mapping is ours to free. */
