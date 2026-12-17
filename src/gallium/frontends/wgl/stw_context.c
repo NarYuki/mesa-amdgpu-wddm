@@ -52,6 +52,10 @@
 #include "stw_tls.h"
 
 #include "main/context.h"
+#include "main/glthread.h"
+#include "util/u_cpu_detect.h"
+#include "util/u_debug.h"
+#include "util/os_misc.h"
 #include "glapi/glapi/gen/dispatch.h"
 
 struct stw_context *
@@ -62,6 +66,22 @@ stw_current_context(void)
    st = (stw_dev) ? st_api_get_current() : NULL;
 
    return (struct stw_context *) ((st) ? st->frontend_context : NULL);
+}
+
+
+/* The GL thread owns the pipe context while it has work queued; whatever
+ * touches the context from the application's thread waits for it first. */
+void
+stw_context_sync(struct stw_context *ctx)
+{
+   if (ctx && ctx->st)
+      _mesa_glthread_finish(ctx->st->ctx);
+}
+
+void
+stw_sync_current(void)
+{
+   stw_context_sync(stw_current_context());
 }
 
 
@@ -110,6 +130,8 @@ DrvShareLists(DHGLRC dhglrc1, DHGLRC dhglrc2)
    ctx2 = stw_lookup_context_locked( dhglrc2 );
 
    if (ctx1 && ctx2) {
+      stw_context_sync(ctx1);
+      stw_context_sync(ctx2);
       ret = _mesa_share_state(ctx2->st->ctx, ctx1->st->ctx);
       ctx1->shared = true;
       ctx2->shared = true;
@@ -270,6 +292,16 @@ stw_create_context_attribs(HDC hdc, INT iLayerPlane, struct stw_context *shareCt
                             st_context_invalidate_state);
    }
 
+   /* Marshal GL calls to a worker thread, as the DRI frontend does: on by
+    * default with four or more CPUs, mesa_glthread=0/1 overrides. Last. */
+   {
+      bool enable_glthread = util_get_cpu_caps()->nr_cpus >= 4;
+      if (os_get_option("mesa_glthread"))
+         enable_glthread = debug_get_bool_option("mesa_glthread", false);
+      if (enable_glthread)
+         _mesa_glthread_init(ctx->st->ctx);
+   }
+
    return ctx;
 
 no_st_ctx:
@@ -316,6 +348,7 @@ stw_destroy_context(struct stw_context *ctx)
       hud_destroy(ctx->hud, NULL);
    }
 
+   stw_context_sync(ctx);
    st_destroy_context(ctx->st);
    FREE(ctx);
 }
@@ -439,6 +472,23 @@ release_old_framebuffers(struct stw_framebuffer *old_fb, struct stw_framebuffer 
    }
 }
 
+/* Whether a context made for one pixel format can be made current on a
+ * drawable of another: the same colour and depth/stencil formats and sample
+ * count (single or double buffered, with or without an accumulation buffer:
+ * those are the drawable's own). The vendors' drivers take such pairs, and
+ * applications rely on it (a pbuffer chosen by its own attribute list read
+ * through a window's context). */
+static bool
+stw_pixelformats_compatible(const struct stw_pixelformat_info *a,
+                            const struct stw_pixelformat_info *b)
+{
+   return a == b ||
+          (a && b &&
+           a->stvis.color_format == b->stvis.color_format &&
+           a->stvis.depth_stencil_format == b->stvis.depth_stencil_format &&
+           a->stvis.samples == b->stvis.samples);
+}
+
 BOOL
 stw_make_current(struct stw_framebuffer *fb, struct stw_framebuffer *fbRead, struct stw_context *ctx)
 {
@@ -449,6 +499,9 @@ stw_make_current(struct stw_framebuffer *fb, struct stw_framebuffer *fbRead, str
       return false;
 
    old_ctx = stw_current_context();
+   stw_context_sync(old_ctx);
+   if (ctx != old_ctx)
+      stw_context_sync(ctx);
    if (old_ctx != NULL) {
       if (old_ctx == ctx) {
          if (old_ctx->current_framebuffer == fb && old_ctx->current_read_framebuffer == fbRead) {
@@ -456,19 +509,17 @@ stw_make_current(struct stw_framebuffer *fb, struct stw_framebuffer *fbRead, str
             return true;
          }
       } else {
-         if (old_ctx->shared ||
-            /* Using a winsys framebuffer effectively means that there's sharing since another
-             * context might end up using the same resources. */
-            (old_ctx->current_framebuffer && old_ctx->current_framebuffer->winsys_framebuffer)) {
-            if (old_ctx->current_framebuffer) {
-               stw_st_flush(old_ctx->st, old_ctx->current_framebuffer->drawable,
-                            ST_FLUSH_FRONT | ST_FLUSH_WAIT);
-            } else {
-               struct pipe_fence_handle *fence = NULL;
-               st_context_flush(old_ctx->st,
-                                ST_FLUSH_FRONT | ST_FLUSH_WAIT, &fence,
-                                NULL, NULL);
-            }
+         /* A context that shares objects, or a winsys framebuffer another
+          * context may draw to: upstream waits here for the GPU to finish.
+          * The commands are submitted in order to one queue of the adapter
+          * and what another context does with the shared objects is queued
+          * behind them, so the flush is enough; the wait made every
+          * wglMakeCurrent of an application that releases its context each
+          * frame (Cinema 4D: twice a frame) a glFinish. */
+         if (old_ctx->current_framebuffer &&
+             old_ctx->current_framebuffer->winsys_framebuffer) {
+            stw_st_flush(old_ctx->st, old_ctx->current_framebuffer->drawable,
+                         ST_FLUSH_FRONT | ST_FLUSH_WAIT);
          } else {
             if (old_ctx->current_framebuffer)
                stw_st_flush(old_ctx->st, old_ctx->current_framebuffer->drawable,
@@ -480,11 +531,11 @@ stw_make_current(struct stw_framebuffer *fb, struct stw_framebuffer *fbRead, str
    }
 
    if (ctx) {
-      if (ctx->pfi && fb && fb->pfi != ctx->pfi) {
+      if (ctx->pfi && fb && !stw_pixelformats_compatible(fb->pfi, ctx->pfi)) {
          SetLastError(ERROR_INVALID_PIXEL_FORMAT);
          goto fail;
       }
-      if (ctx->pfi && fbRead && fbRead->pfi != ctx->pfi) {
+      if (ctx->pfi && fbRead && !stw_pixelformats_compatible(fbRead->pfi, ctx->pfi)) {
          SetLastError(ERROR_INVALID_PIXEL_FORMAT);
          goto fail;
       }

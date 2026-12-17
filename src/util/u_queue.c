@@ -24,6 +24,9 @@
  * of the Software.
  */
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "u_queue.h"
 
 #include "c11/threads.h"
@@ -257,6 +260,18 @@ util_queue_thread_func(void *input)
       /* The nice() function can only set a maximum of 19. */
       setpriority(PRIO_PROCESS, syscall(SYS_gettid), 19);
    }
+#endif
+
+#if defined(_WIN32)
+   /* The threads the application's frame passes through (glthread "gl", the
+    * threaded context "gdrv") run above the application's own worker threads:
+    * with every core busy (a block game building chunks on all of them) a
+    * frame otherwise waits a scheduler quantum at each hand-over. Background
+    * queues (shader compilation) go below. */
+   if (queue->flags & UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY)
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+   else if (!strcmp(queue->name, "gl") || !strcmp(queue->name, "gdrv"))
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
 
    if (strlen(queue->name) > 0) {

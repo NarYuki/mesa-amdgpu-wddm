@@ -254,6 +254,7 @@ stw_call_window_proc(int nCode, WPARAM wParam, LPARAM lParam)
          }
       }
       else if (pParams->message == WM_DESTROY) {
+         stw_sync_current();
          stw_lock_framebuffers(stw_dev);
          fb = stw_framebuffer_from_hwnd_hdc_locked( pParams->hwnd, NULL );
          if (fb) {
@@ -597,6 +598,8 @@ DrvPresentBuffers(HDC hdc, LPPRESENTBUFFERS data)
    if (!stw_dev)
       return false;
 
+   stw_sync_current();
+
    fb = stw_framebuffer_from_hdc( hdc );
    if (fb == NULL)
       return false;
@@ -774,6 +777,8 @@ DrvSwapBuffers(HDC hdc)
 
    if (!stw_dev)
       return false;
+
+   stw_sync_current();
 
    fb = stw_framebuffer_from_hdc( hdc );
    if (fb == NULL)

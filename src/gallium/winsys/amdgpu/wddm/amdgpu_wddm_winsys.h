@@ -44,7 +44,7 @@ struct amdgpu_wddm_winsys {
     * DISCARD map of a busy buffer, and a kernel allocation + VA map + residency wait per discard,
     * plus a CPU wait for the old BO's fence, made D3D (DWM) crawl. Off when cache_max is 0. */
    simple_mtx_t cache_mtx;
-   struct amdgpu_wddm_bo *cache[128];
+   struct amdgpu_wddm_bo *cache[1024];
    unsigned cache_n, cache_max;
    uint64_t cache_bytes;
    bool vram_cpu_refused; /* KMD refused CPU-visible VRAM once: mappable BOs go to GTT */

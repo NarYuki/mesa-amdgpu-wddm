@@ -514,7 +514,9 @@ if with_tests
     )
   endif
 
-  if with_shader_cache
+  # The cache test is written against POSIX and covers the database and
+  # single-file caches, which Windows does not have.
+  if with_shader_cache and host_machine.system() != 'windows'
     files_util_tests += files(
       'tests/cache_test.cpp',
     )

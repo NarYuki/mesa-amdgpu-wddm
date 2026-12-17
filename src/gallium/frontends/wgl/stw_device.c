@@ -49,6 +49,15 @@
 
 struct stw_device *stw_dev = NULL;
 
+/* Called on the GL thread when it starts; nothing to bind on Windows. */
+static void
+stw_set_background_context(struct st_context *st,
+                           struct util_queue_monitoring *queue_info)
+{
+   (void) st;
+   (void) queue_info;
+}
+
 static int
 stw_get_param(struct pipe_frontend_screen *fscreen,
               enum st_manager_param param)
@@ -160,6 +169,7 @@ stw_init(const struct stw_winsys *stw_winsys)
       goto error1;
 
    stw_dev->fscreen->get_param = stw_get_param;
+   stw_dev->fscreen->set_background_context = stw_set_background_context;
 
    InitializeCriticalSection(&stw_dev->screen_mutex);
    InitializeCriticalSection(&stw_dev->ctx_mutex);

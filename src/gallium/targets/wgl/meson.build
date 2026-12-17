@@ -20,9 +20,24 @@ if with_radeonsi_wddm
   _wgl_vl = libgalliumvl
   _wgl_extra_deps += [driver_radeonsi, idep_xmlconfig]
 endif
+# The driver's version as a resource: applications read it from the OpenGL
+# driver's file (Cinema 4D takes an AMD adapter whose driver file carries no
+# version for a broken driver and turns its enhanced viewport off).
+_wgl_ver = meson.project_version().split('-')[0].split('.')
+_wgl_rc_conf = configuration_data()
+_wgl_rc_conf.set('VER_MAJOR', _wgl_ver[0])
+_wgl_rc_conf.set('VER_MINOR', _wgl_ver[1])
+_wgl_rc_conf.set('VER_PATCH', _wgl_ver[2])
+_wgl_rc_conf.set('NAME', gallium_wgl_name)
+_wgl_rc = import('windows').compile_resources(configure_file(
+  configuration : _wgl_rc_conf,
+  input : 'gallium_wgl.rc.in',
+  output : 'gallium_wgl.rc',
+))
+
 libgallium_wgl = shared_library(
   gallium_wgl_name,
-  ['wgl.c'],
+  ['wgl.c', _wgl_rc],
   c_args : _wgl_c_args,
   vs_module_defs : wgl_def,
   include_directories : [

@@ -27,12 +27,6 @@
 #include "util/u_queue.h"
 #include "util/disk_cache.h"
 
-#if DETECT_OS_WINDOWS
-
-/* TODO: implement disk cache support on windows */
-
-#else
-
 #include "util/fossilize_db.h"
 #include "util/mesa_cache_db.h"
 #include "util/mesa_cache_db_multipart.h"
@@ -188,8 +182,6 @@ disk_cache_delete_old_cache(void);
 
 #ifdef __cplusplus
 }
-#endif
-
 #endif
 
 #endif /* DISK_CACHE_OS_H */

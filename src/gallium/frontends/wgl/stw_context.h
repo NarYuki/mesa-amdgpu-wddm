@@ -81,4 +81,7 @@ BOOL stw_make_current_by_handles( HDC hDrawDC, HDC hReadDC, DHGLRC dhglrc );
 
 void stw_notify_current_locked( struct stw_framebuffer *fb );
 
+void stw_context_sync(struct stw_context *ctx);
+void stw_sync_current(void);
+
 #endif /* STW_CONTEXT_H */

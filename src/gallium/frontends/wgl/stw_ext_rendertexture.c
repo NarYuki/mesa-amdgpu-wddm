@@ -104,7 +104,7 @@ translate_texture_format(unsigned wgl_format)
 BOOL WINAPI
 wglBindTexImageARB(HPBUFFERARB hPbuffer, int iBuffer)
 {
-   struct stw_context *curctx = stw_current_context();
+   struct stw_context *curctx = (stw_sync_current(), stw_current_context());
    struct stw_framebuffer *fb, *old_fb, *old_fbRead;
    GLenum texFormat, srcBuffer, target;
    bool retVal;

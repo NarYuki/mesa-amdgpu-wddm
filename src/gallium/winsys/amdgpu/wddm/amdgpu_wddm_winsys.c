@@ -232,7 +232,9 @@ amdgpu_wddm_winsys_create(const struct amdgpu_wddm_adapter *adapter,
    ws->base.read_registers = amdgpu_wddm_read_registers;
    ws->base.pin_threads_to_L3_cache = amdgpu_wddm_pin_threads_to_L3_cache;
    simple_mtx_init(&ws->cache_mtx, mtx_plain);
-   ws->cache_max = 128; /* AMDGPU_WDDM_NO_BO_CACHE=1 turns it off */
+   /* A block game replaces hundreds of vertex buffers while it loads chunks:
+    * room for them (CACHE_MAX_BYTES bounds the memory). */
+   ws->cache_max = 1024; /* AMDGPU_WDDM_NO_BO_CACHE=1 turns it off */
    if (getenv("AMDGPU_WDDM_NO_BO_CACHE"))
       ws->cache_max = 0;
    amdgpu_wddm_bo_init_functions(ws);

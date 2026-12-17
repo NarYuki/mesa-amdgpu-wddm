@@ -152,6 +152,8 @@ static DWORD WINAPI
 radeonsi_wddm_presenter(void *unused)
 {
    (void)unused;
+   /* The frame is done when this thread has handed it on: above the application's workers. */
+   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
    for (;;) {
       struct wddm_frame *f;
 
@@ -454,6 +456,17 @@ wgl_get_name(void)
 }
 
 
+static bool
+wgl_present_needs_finish(void)
+{
+#ifdef GALLIUM_RADEONSI_WDDM
+   /* The presenter thread waits for the frame's fence before it presents. */
+   if (use_radeonsi_wddm)
+      return false;
+#endif
+   return true;
+}
+
 static const struct stw_winsys stw_winsys = {
    &wgl_screen_create,
    &wgl_present,
@@ -467,6 +480,7 @@ static const struct stw_winsys stw_winsys = {
    NULL, /* compose */
    &wgl_create_framebuffer,
    &wgl_get_name,
+   &wgl_present_needs_finish,
 };
 
 

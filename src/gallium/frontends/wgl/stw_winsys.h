@@ -135,6 +135,16 @@ struct stw_winsys
     */
    const char *
    (*get_name)(void);
+
+   /**
+    * Whether present() needs the frame's rendering finished when it is called
+    * (a CPU copy of the pixels does). A winsys that hands the frame to the GPU
+    * and orders the present behind the rendering itself returns false, and
+    * the swap does not wait for the GPU on the application's thread.
+    * NULL: it does.
+    */
+   bool
+   (*present_needs_finish)(void);
 };
 
 bool

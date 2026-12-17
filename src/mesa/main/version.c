@@ -133,7 +133,16 @@ create_version_string(struct gl_context *ctx, const char *prefix)
    ctx->VersionString = malloc(max);
    if (ctx->VersionString) {
       snprintf(ctx->VersionString, max,
+		     /* Applications read the last word of this string as the
+		      * driver's version number, as it is with the vendors' drivers
+		      * (Cinema 4D turns its enhanced viewport off on an AMD adapter
+		      * when that word has no dot in it), so the Windows driver ends
+		      * it with the version and leaves the git revision out. */
+#ifdef _WIN32
+		     "%s%u.%u%s Mesa " PACKAGE_VERSION,
+#else
 		     "%s%u.%u%s Mesa " PACKAGE_VERSION MESA_GIT_SHA1,
+#endif
 		     prefix,
 		     ctx->Version / 10, ctx->Version % 10,
 		     _mesa_is_desktop_gl_core(ctx) ? " (Core Profile)" :
